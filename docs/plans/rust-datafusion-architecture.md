@@ -28,7 +28,7 @@ Key architectural properties:
 
 ## 2. Target Cargo Workspace Layout
 
-> **Naming convention:** Workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's standard `hyper` HTTP crate (and `RUST_LOG=hyper=...` tracing noise) as well as the Hyper terminal.
+> **Naming convention:** Workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's standard `hyper` HTTP crate (and `RUST_LOG=hyper=...` tracing noise) as well as the Hyper terminal. Folders use short names (`crates/auth`, …) while package names keep the `hyperd-*` prefix.
 
 ```text
 Hyper/
@@ -41,14 +41,14 @@ hyperd/
 │   └── db_configs/
 │       └── example_db.yaml
 └── crates/
-    ├── hyperd-auth/             # Immutable UserContext, JWT verification, fail-closed claim helpers
-    ├── hyperd-config/           # YAML models, ${VAR} expansion, db_config merging & validation
-    ├── hyperd-policy/           # Hierarchical RBAC, sqlparser-rs AST guardrails, column/object filtering
-    ├── hyperd-engine/           # Hardened DataFusion SessionContext, GovernedTableProvider, Arrow->JSON
-    ├── hyperd-storage/          # ConfinedObjectStore over object_store (local, shares, S3/GCS/Azure)
-    ├── hyperd-connectors/       # Feature-gated connectors (SQL, REST, MCP, FS, Parquet, Iceberg, Delta)
-    ├── hyperd-registry/         # UnifiedRegistry: probing, health, catalog projection, federation, moka cache
-    └── hyperd-server/              # `hyperd` CLI binary & rmcp server (Streamable HTTP + stdio)
+    ├── auth/                   # hyperd-auth — Immutable UserContext, JWT verification, fail-closed claim helpers
+    ├── config/                 # hyperd-config — YAML models, ${VAR} expansion, db_config merging & validation
+    ├── policy/                 # hyperd-policy — Hierarchical RBAC, sqlparser-rs AST guardrails, column/object filtering
+    ├── engine/                 # hyperd-engine — Hardened DataFusion SessionContext, GovernedTableProvider, Arrow->JSON
+    ├── storage/                # hyperd-storage — ConfinedObjectStore over object_store (local, shares, S3/GCS/Azure)
+    ├── connectors/             # hyperd-connectors — Feature-gated connectors (SQL, REST, MCP, FS, Parquet, Iceberg, Delta)
+    ├── registry/               # hyperd-registry — UnifiedRegistry: probing, health, catalog projection, federation, moka cache
+    └── server/                 # hyperd-server — `hyperd` CLI binary & rmcp server (Streamable HTTP + stdio)
 ```
 
 ### Crate Responsibilities

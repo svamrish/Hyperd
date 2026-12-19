@@ -7,18 +7,18 @@
 
 ## Workspace Architecture
 
-All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's `hyper` HTTP crate and the Hyper terminal.
+All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's `hyper` HTTP crate and the Hyper terminal. Crate folders use short names (`crates/auth`, …) while package names keep the `hyperd-*` prefix.
 
 | Crate | Purpose | Planned Phase |
 | :--- | :--- | :--- |
-| [`crates/hyperd-auth`](crates/hyperd-auth) | Immutable `UserContext`, fail-closed role/claim helpers, and JWT verification (`HS256`/`RS256`/`ES256`, optional JWKS) | Phase 1 |
-| [`crates/hyperd-config`](crates/hyperd-config) | YAML config models, `${VAR}` expansion, `db_config` merging, storage/catalog/scan-limit configs | Phase 1 |
-| [`crates/hyperd-policy`](crates/hyperd-policy) | Hierarchical RBAC (`source -> database -> object -> column`), static schema projection, `sqlparser-rs` AST SQL guardrails | Phase 1 |
-| [`crates/hyperd-engine`](crates/hyperd-engine) | Hardened per-request DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0`, masking), bounded Arrow-to-JSON | Phase 2 |
-| [`crates/hyperd-storage`](crates/hyperd-storage) | `ConfinedObjectStore` over `object_store` (local FS, mounted SMB/NFS shares, S3/GCS/Azure) with path confinement & scan limits | Phase 3 |
-| [`crates/hyperd-connectors`](crates/hyperd-connectors) | Feature-gated adapters for SQL DBs, REST APIs, upstream MCP servers, files/shares, Parquet, Iceberg, and Delta Lake | Phases 3–4 |
-| [`crates/hyperd-registry`](crates/hyperd-registry) | `UnifiedRegistry` for probing, health tracking, catalog projection, cross-source federation, and `moka` TTL/snapshot caching | Phase 2 |
-| [`crates/hyperd-server`](crates/hyperd-server) | Single `hyperd` CLI binary (`serve`, `validate`, `doctor`) & `rmcp` MCP server (Streamable HTTP + `stdio`) | Phase 2 |
+| [`hyperd-auth`](crates/auth) | Immutable `UserContext`, fail-closed role/claim helpers, and JWT verification (`HS256`/`RS256`/`ES256`, optional JWKS) | Phase 1 |
+| [`hyperd-config`](crates/config) | YAML config models, `${VAR}` expansion, `db_config` merging, storage/catalog/scan-limit configs | Phase 1 |
+| [`hyperd-policy`](crates/policy) | Hierarchical RBAC (`source -> database -> object -> column`), static schema projection, `sqlparser-rs` AST SQL guardrails | Phase 1 |
+| [`hyperd-engine`](crates/engine) | Hardened per-request DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0`, masking), bounded Arrow-to-JSON | Phase 2 |
+| [`hyperd-storage`](crates/storage) | `ConfinedObjectStore` over `object_store` (local FS, mounted SMB/NFS shares, S3/GCS/Azure) with path confinement & scan limits | Phase 3 |
+| [`hyperd-connectors`](crates/connectors) | Feature-gated adapters for SQL DBs, REST APIs, upstream MCP servers, files/shares, Parquet, Iceberg, and Delta Lake | Phases 3–4 |
+| [`hyperd-registry`](crates/registry) | `UnifiedRegistry` for probing, health tracking, catalog projection, cross-source federation, and `moka` TTL/snapshot caching | Phase 2 |
+| [`hyperd-server`](crates/server) | Single `hyperd` CLI binary (`serve`, `validate`, `doctor`) & `rmcp` MCP server (Streamable HTTP + `stdio`) | Phase 2 |
 
 ## Data Sources (Planned)
 
