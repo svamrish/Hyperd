@@ -1,7 +1,7 @@
 [project]
 name = "hyper"
 version = "0.1.0"
-description = "Reusable data governance layer: identity/RBAC, governed MCP/REST data registry, and DuckDB row/column security sandbox"
+description = "Single governed MCP endpoint unifying relational databases, APIs, network file shares, filesystems, and lakehouse data with RBAC, row/column security, and DuckDB sandboxing"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -1,6 +1,20 @@
 # Hyper
 
-Reusable, framework-agnostic Python data governance library extracted from **Graphica**.
+**Hyper** is designed to serve as a **single, governed Model Context Protocol (MCP) endpoint** unifying heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and lakehouse tables—behind one policy-enforced interface.
+
+Built as a reusable, framework-agnostic Python data governance library extracted from **Graphica**, Hyper provides consistent identity, role-based access control (RBAC), SQL guardrails, and isolated row/column-level security across every connected source.
+
+## Data Sources
+
+| Source Type | Connectors / Scope | Status |
+| :--- | :--- | :--- |
+| **Relational Databases** | `mcp_stdio`, `mcp_http`/`sse`, `dbhub` (e.g., PostgreSQL, MySQL, SQL Server via MCP) | Supported |
+| **REST / HTTP APIs** | `rest` connector with RBAC and response scoping | Supported |
+| **Upstream MCP Servers** | `mcp_stdio` & `mcp_http`/`sse` federation under unified RBAC and SQL guardrails | Supported |
+| **Local Filesystems & Network File Shares** | Local directories and SMB/NFS/cloud shares with strict path confinement and RBAC | Planned |
+| **Parquet & Open Table Formats** | Apache Parquet, Apache Iceberg, and Delta Lake ([plan](docs/plans/parquet-and-opentable.md)) | Planned |
+
+## Core Building Blocks
 
 Hyper provides three cohesive building blocks:
 
@@ -91,3 +105,9 @@ uv run pytest tests
 ```
 
 See [`examples/connections.yaml`](examples/connections.yaml) and [`examples/db_configs/example_db.yaml`](examples/db_configs/example_db.yaml) for full configuration syntax.
+
+## Roadmap
+
+- **Single MCP Server Endpoint** — Standalone MCP server façade (`stdio`, `SSE`, and Streamable HTTP) exposing `UnifiedRegistry` as one governed endpoint with per-request JWT authentication and role-scoped tool/schema discovery.
+- **Filesystem & Network File Share Connectors** — Governed connectors for local filesystems and network shares (SMB/NFS/cloud shares) with root-prefix confinement, schema/file discovery, and RBAC/RLS enforcement.
+- [Parquet & Open Table Format Support Plan](docs/plans/parquet-and-opentable.md) — Planned support for governed Apache Parquet, Apache Iceberg, and Delta Lake connectors with pushdown scanning, snapshot-aware caching, and RBAC/RLS enforcement.
