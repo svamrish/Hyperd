@@ -1,0 +1,24 @@
+[package]
+name = "hyperd-server"
+description = "Single-binary hyperd CLI and MCP server (Streamable HTTP + stdio)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hyperd"
+path = "src/main.rs"
+
+[dependencies]
+hyperd-auth.workspace = true
+hyperd-config.workspace = true
+hyperd-policy.workspace = true
+hyperd-engine.workspace = true
+hyperd-storage.workspace = true
+hyperd-connectors.workspace = true
+hyperd-registry.workspace = true
+
+[lints]
+workspace = true

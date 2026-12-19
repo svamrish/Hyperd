@@ -1,131 +1,53 @@
-# Hyper
 # hyperd
 
-**Hyper** is designed to serve as a **single, governed Model Context Protocol (MCP) endpoint** unifying heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and lakehouse tables—behind one policy-enforced interface.
-**hyperd** is designed to serve as a **single, governed Model Context Protocol (MCP) endpoint** unifying heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and lakehouse tables—behind one policy-enforced interface.
+**hyperd** is a **single, governed Model Context Protocol (MCP) endpoint** written in **Rust** and powered by **Apache DataFusion**. It is designed to unify heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and open lakehouse tables—behind one policy-enforced binary supporting both **Streamable HTTP** (multi-tenant JWT) and **`stdio`** transports.
 
-Built as a reusable, framework-agnostic Python data governance library, Hyper provides consistent identity, role-based access control (RBAC), SQL guardrails, and isolated row/column-level security across every connected source.
-Built as a reusable, framework-agnostic Python data governance library, hyperd provides consistent identity, role-based access control (RBAC), SQL guardrails, and isolated row/column-level security across every connected source.
+> **Status:** Phase 0 Cargo workspace scaffold is complete. Core governance, DataFusion execution, MCP server, and connectors are being built incrementally across Phases 1–5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
+> **Legacy Python Library:** The previous Python implementation (`hyperd`) is archived on the [`legacy-python`](https://github.com/svamrish/hyperd/tree/legacy-python) branch.
 
-## Data Sources
+## Workspace Architecture
 
-| Source Type | Connectors / Scope | Status |
+All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's `hyper` HTTP crate and the Hyper terminal.
+
+| Crate | Purpose | Planned Phase |
 | :--- | :--- | :--- |
-| **Relational Databases** | `mcp_stdio`, `mcp_http`/`sse`, `dbhub` (e.g., PostgreSQL, MySQL, SQL Server via MCP) | Supported |
-| **REST / HTTP APIs** | `rest` connector with RBAC and response scoping | Supported |
-| **Upstream MCP Servers** | `mcp_stdio` & `mcp_http`/`sse` federation under unified RBAC and SQL guardrails | Supported |
-| **Local Filesystems & Network File Shares** | Local directories and SMB/NFS/cloud shares with strict path confinement and RBAC | Planned |
-| **Parquet & Open Table Formats** | Apache Parquet, Apache Iceberg, and Delta Lake ([plan](docs/plans/parquet-and-opentable.md)) | Planned |
+| [`crates/hyperd-auth`](crates/hyperd-auth) | Immutable `UserContext`, fail-closed role/claim helpers, and JWT verification (`HS256`/`RS256`/`ES256`, optional JWKS) | Phase 1 |
+| [`crates/hyperd-config`](crates/hyperd-config) | YAML config models, `${VAR}` expansion, `db_config` merging, storage/catalog/scan-limit configs | Phase 1 |
+| [`crates/hyperd-policy`](crates/hyperd-policy) | Hierarchical RBAC (`source -> database -> object -> column`), static schema projection, `sqlparser-rs` AST SQL guardrails | Phase 1 |
+| [`crates/hyperd-engine`](crates/hyperd-engine) | Hardened per-request DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0`, masking), bounded Arrow-to-JSON | Phase 2 |
+| [`crates/hyperd-storage`](crates/hyperd-storage) | `ConfinedObjectStore` over `object_store` (local FS, mounted SMB/NFS shares, S3/GCS/Azure) with path confinement & scan limits | Phase 3 |
+| [`crates/hyperd-connectors`](crates/hyperd-connectors) | Feature-gated adapters for SQL DBs, REST APIs, upstream MCP servers, files/shares, Parquet, Iceberg, and Delta Lake | Phases 3–4 |
+| [`crates/hyperd-registry`](crates/hyperd-registry) | `UnifiedRegistry` for probing, health tracking, catalog projection, cross-source federation, and `moka` TTL/snapshot caching | Phase 2 |
+| [`crates/hyperd-server`](crates/hyperd-server) | Single `hyperd` CLI binary (`serve`, `validate`, `doctor`) & `rmcp` MCP server (Streamable HTTP + `stdio`) | Phase 2 |
 
-## Core Building Blocks
+## Data Sources (Planned)
 
-Hyper provides three cohesive building blocks:
-hyperd provides three cohesive building blocks:
-
-- **`hyper.auth`** — Immutable `UserContext`, role/claim helpers, and configurable `JwtAuthenticator` (`decode_jwt_token`). Optional FastAPI integration lives in `hyper.auth.fastapi`.
-- **`hyper.registry`** — `UnifiedRegistry` for MCP (`stdio` & `sse`) and REST sources with YAML configuration loading (`${VAR}` expansion and `db_config` merging), hierarchical RBAC (`database -> object -> column`), static schema projection, `sqlglot` AST + regex SQL guardrails, defense-in-depth row column filtering, and TTL result caching.
-- **`hyper.sandbox`** — Per-request in-memory `DuckDBSandbox` (`enable_external_access=False`) with parameterized row-level security (`TablePolicy.row_filter_column` / `row_filter_claim`), role-based column redaction, `sqlglot` SQL AST hardening & view rewriting, zero-copy PyArrow ingestion/output, and timed query interruption.
-- **`hyperd.auth`** — Immutable `UserContext`, role/claim helpers, and configurable `JwtAuthenticator` (`decode_jwt_token`). Optional FastAPI integration lives in `hyperd.auth.fastapi`.
-- **`hyperd.registry`** — `UnifiedRegistry` for MCP (`stdio` & `sse`) and REST sources with YAML configuration loading (`${VAR}` expansion and `db_config` merging), hierarchical RBAC (`database -> object -> column`), static schema projection, `sqlglot` AST + regex SQL guardrails, defense-in-depth row column filtering, and TTL result caching.
-- **`hyperd.sandbox`** — Per-request in-memory `DuckDBSandbox` (`enable_external_access=False`) with parameterized row-level security (`TablePolicy.row_filter_column` / `row_filter_claim`), role-based column redaction, `sqlglot` SQL AST hardening & view rewriting, zero-copy PyArrow ingestion/output, and timed query interruption.
-
-## Installation
-
-Core library (no FastAPI dependency):
-
-```bash
-uv add hyper
-uv add hyperd
-```
-
-With optional FastAPI JWT dependency:
-
-```bash
-uv add "hyper[fastapi]"
-uv add "hyperd[fastapi]"
-```
-
-For local editable consumption in a sibling `uv` workspace:
-
-```toml
-# Workspace root pyproject.toml
-[tool.uv.sources]
-hyper = { path = "../Hyper", editable = true }
-hyperd = { path = "../hyperd", editable = true }
-```
-
-## Quick Start
-
-### Identity & Optional FastAPI Dependency
-
-```python
-from hyper.auth import JwtAuthenticator, UserContext
-from hyperd.auth import JwtAuthenticator, UserContext
-
-auth = JwtAuthenticator(secret="your-secret")
-user: UserContext = auth.decode(bearer_token)
-
-# Optional FastAPI integration (requires hyper[fastapi])
-# Optional FastAPI integration (requires hyperd[fastapi])
-from fastapi import Depends, FastAPI
-from hyper.auth.fastapi import get_current_user
-from hyperd.auth.fastapi import get_current_user
-
-app = FastAPI()
-
-@app.get("/me")
-def me(user: UserContext = Depends(get_current_user)):
-    return user.model_dump()
-```
-
-### Governed Data Registry
-
-```python
-from hyper.registry import UnifiedRegistry
-from hyperd.registry import UnifiedRegistry
-
-registry = UnifiedRegistry("examples/connections.yaml")
-await registry.startup()
-
-tools = registry.get_tools_for_user(user)
-schemas = registry.get_cached_schemas_for_user(user)
-rows = await registry.call_tool("analytics_db__execute_sql", {"sql": "SELECT order_id, region FROM public.sales_summary"}, user)
-
-await registry.shutdown()
-```
-
-### DuckDB Row/Column Security Sandbox
-
-```python
-from hyper.registry import TablePolicy
-from hyper.sandbox import DuckDBSandbox, SandboxConfig
-from hyperd.registry import TablePolicy
-from hyperd.sandbox import DuckDBSandbox, SandboxConfig
-
-policy = TablePolicy(
-    row_filter_column="tenant_id",
-    row_filter_claim="tenant_id",
-    masked_columns={"viewer": ["margin"]},
-)
-
-with DuckDBSandbox(user, config=SandboxConfig(query_timeout_sec=5.0)) as sandbox:
-    sandbox.load_and_scope_dataset("sales", rows, policy=policy)
-    result = sandbox.execute_timed_query("SELECT region, margin FROM sales")
-```
+| Source Type | Connectors / Scope | Planned Phase |
+| :--- | :--- | :--- |
+| **Local Filesystems & Network File Shares** | Local directories and mounted SMB/NFS shares (Parquet, CSV, JSON/NDJSON + `list_files`/`read_file`) via `ConfinedObjectStore` | Phase 3 |
+| **REST / HTTP APIs** | `reqwest` connector emitting Arrow `RecordBatch` with dynamic tool registration | Phase 3 |
+| **Relational Databases** | `sqlx` (PostgreSQL, SQLite, MySQL) and `tiberius` (MSSQL) feature-gated connectors | Phase 3 |
+| **Upstream MCP Servers** | `rmcp` client federation over `stdio` and Streamable HTTP/SSE | Phase 3 |
+| **Parquet & Open Table Formats** | Cloud Hive-partitioned Parquet, Apache Iceberg (`iceberg-rust`), and Delta Lake (`deltalake`) with pushdown & time travel | Phase 4 |
 
 ## Development
 
+Requires Rust `1.85+` (edition `2024`; see [`rust-toolchain.toml`](rust-toolchain.toml)):
+
 ```bash
-uv sync --group dev
-uv run pytest tests
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p hyperd-server -- --version
 ```
 
-See [`examples/connections.yaml`](examples/connections.yaml) and [`examples/db_configs/example_db.yaml`](examples/db_configs/example_db.yaml) for full configuration syntax.
+Example YAML configurations live in [`examples/connections.yaml`](examples/connections.yaml) and [`examples/db_configs/example_db.yaml`](examples/db_configs/example_db.yaml).
 
-## Roadmap
+## Roadmap & Plans
 
-- [Rust + DataFusion Architecture & Rewrite Plan](docs/plans/rust-datafusion-architecture.md) — Planned pure-Rust rewrite of Hyper as a single-binary MCP gateway (`rmcp`, Streamable HTTP + `stdio`) powered by Apache DataFusion, unifying relational databases, APIs, file shares, filesystems, and Parquet/Iceberg/Delta lakehouse tables.
-- [Rust + DataFusion Architecture & Rewrite Plan](docs/plans/rust-datafusion-architecture.md) — Planned pure-Rust rewrite of hyperd as a single-binary MCP gateway (`rmcp`, Streamable HTTP + `stdio`) powered by Apache DataFusion, unifying relational databases, APIs, file shares, filesystems, and Parquet/Iceberg/Delta lakehouse tables.
-- **Single MCP Server Endpoint** — Standalone MCP server façade (`stdio`, `SSE`, and Streamable HTTP) exposing `UnifiedRegistry` as one governed endpoint with per-request JWT authentication and role-scoped tool/schema discovery.
-- **Filesystem & Network File Share Connectors** — Governed connectors for local filesystems and network shares (SMB/NFS/cloud shares) with root-prefix confinement, schema/file discovery, and RBAC/RLS enforcement.
-- [Parquet & Open Table Format Support Plan](docs/plans/parquet-and-opentable.md) — Planned support for governed Apache Parquet, Apache Iceberg, and Delta Lake connectors with pushdown scanning, snapshot-aware caching, and RBAC/RLS enforcement (folded into the Rust + DataFusion plan above).
+- [Rust + DataFusion Architecture & Rewrite Plan](docs/plans/rust-datafusion-architecture.md) — Full workspace design, governance invariants, MCP contract, lakehouse integration, and Phases 0–5 delivery plan.
+- [Parquet & Open Table Format Support Plan](docs/plans/parquet-and-opentable.md) — Earlier Python-era lakehouse plan superseded by and folded into Phases 3–4 of the Rust + DataFusion plan.
+
+## License
+
+Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE).

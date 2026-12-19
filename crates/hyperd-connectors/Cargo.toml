@@ -1,0 +1,18 @@
+[package]
+name = "hyperd-connectors"
+description = "Feature-gated SQL, REST, MCP, filesystem, and lakehouse connectors for hyperd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyperd-auth.workspace = true
+hyperd-config.workspace = true
+hyperd-policy.workspace = true
+hyperd-storage.workspace = true
+hyperd-engine.workspace = true
+
+[lints]
+workspace = true

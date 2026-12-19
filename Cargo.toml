@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hyperd-auth",
+    "crates/hyperd-config",
+    "crates/hyperd-policy",
+    "crates/hyperd-engine",
+    "crates/hyperd-storage",
+    "crates/hyperd-connectors",
+    "crates/hyperd-registry",
+    "crates/hyperd-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/svamrish/hyperd"
+description = "Single governed MCP endpoint unifying relational databases, APIs, network file shares, filesystems, and lakehouse data with RBAC, row/column security, and Apache DataFusion"
+
+[workspace.dependencies]
+hyperd-auth = { path = "crates/hyperd-auth" }
+hyperd-config = { path = "crates/hyperd-config" }
+hyperd-policy = { path = "crates/hyperd-policy" }
+hyperd-engine = { path = "crates/hyperd-engine" }
+hyperd-storage = { path = "crates/hyperd-storage" }
+hyperd-connectors = { path = "crates/hyperd-connectors" }
+hyperd-registry = { path = "crates/hyperd-registry" }
+hyperd-server = { path = "crates/hyperd-server" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
