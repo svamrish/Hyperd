@@ -18,8 +18,8 @@ import pyarrow.parquet as pa_parquet
 import sqlglot
 from sqlglot import exp
 
-from hyper.auth import UserContext
-from hyper.registry.models import TablePolicy
+from hyperd.auth import UserContext
+from hyperd.registry.models import TablePolicy
 
 logger = logging.getLogger(__name__)
 

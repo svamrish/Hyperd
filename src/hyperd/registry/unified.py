@@ -7,12 +7,12 @@ import logging
 import time
 from typing import Any
 
-from hyper.auth import UserContext
-from hyper.registry.authorization import RoleBasedToolAuthorizer
-from hyper.registry.config_loader import YamlConfigLoader
-from hyper.registry.connectors.factory import DefaultConnectorFactory
-from hyper.registry.models import SourceConfig
-from hyper.registry.object_filter import (
+from hyperd.auth import UserContext
+from hyperd.registry.authorization import RoleBasedToolAuthorizer
+from hyperd.registry.config_loader import YamlConfigLoader
+from hyperd.registry.connectors.factory import DefaultConnectorFactory
+from hyperd.registry.models import SourceConfig
+from hyperd.registry.object_filter import (
     build_user_schema_from_db_config,
     filter_rows_for_user,
     filter_schema_objects,
@@ -20,7 +20,7 @@ from hyper.registry.object_filter import (
     has_object_restrictions,
     validate_sql_for_user,
 )
-from hyper.registry.protocols import (
+from hyperd.registry.protocols import (
     ConfigLoader,
     ConnectorFactory,
     SourceConnector,

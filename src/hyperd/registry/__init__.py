@@ -1,6 +1,6 @@
-from hyper.registry.authorization import AllowBlockToolFilter, RoleBasedToolAuthorizer
-from hyper.registry.config_loader import YamlConfigLoader, expand_env_vars
-from hyper.registry.connectors import (
+from hyperd.registry.authorization import AllowBlockToolFilter, RoleBasedToolAuthorizer
+from hyperd.registry.config_loader import YamlConfigLoader, expand_env_vars
+from hyperd.registry.connectors import (
     BaseMcpConnector,
     ConnectorBuilder,
     DefaultConnectorFactory,
@@ -8,11 +8,11 @@ from hyper.registry.connectors import (
     McpStdioConnector,
     RestSourceConnector,
 )
-from hyper.registry.mcp_parsing import (
+from hyperd.registry.mcp_parsing import (
     JsonMcpResponseParser,
     SearchObjectsSchemaExtractor,
 )
-from hyper.registry.models import (
+from hyperd.registry.models import (
     ColumnConfig,
     ConnectionsFile,
     DbConfig,
@@ -21,7 +21,7 @@ from hyper.registry.models import (
     SourceConfig,
     TablePolicy,
 )
-from hyper.registry.protocols import (
+from hyperd.registry.protocols import (
     ConfigLoader,
     ConnectorFactory,
     McpResponseParser,
@@ -30,7 +30,7 @@ from hyper.registry.protocols import (
     ToolAuthorizer,
     ToolFilter,
 )
-from hyper.registry.unified import UnifiedRegistry
+from hyperd.registry.unified import UnifiedRegistry
 
 __all__ = [
     "AllowBlockToolFilter",

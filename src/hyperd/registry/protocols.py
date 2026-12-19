@@ -4,8 +4,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from mcp import ClientSession
 
-from hyper.auth import UserContext
-from hyper.registry.models import ConnectionsFile, ProbeResult, SourceConfig
+from hyperd.auth import UserContext
+from hyperd.registry.models import ConnectionsFile, ProbeResult, SourceConfig
 
 
 @runtime_checkable

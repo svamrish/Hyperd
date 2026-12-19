@@ -1,4 +1,4 @@
-# Example Hyper connections configuration.
+# Example hyperd connections configuration.
 # Demonstrates linking a database governance schema via `db_config`,
 # plus an inline REST source with row-level filtering and column redaction policies.
 

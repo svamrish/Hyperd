@@ -6,8 +6,8 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from hyper.auth import UserContext
-from hyper.registry.models import ColumnConfig, DbObjectConfig, SourceConfig
+from hyperd.auth import UserContext
+from hyperd.registry.models import ColumnConfig, DbObjectConfig, SourceConfig
 
 _SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")

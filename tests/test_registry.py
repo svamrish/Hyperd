@@ -7,8 +7,8 @@ from typing import Any
 import httpx
 import pytest
 
-from hyper.auth import UserContext
-from hyper.registry import (
+from hyperd.auth import UserContext
+from hyperd.registry import (
     AllowBlockToolFilter,
     ConnectionsFile,
     DefaultConnectorFactory,
@@ -648,7 +648,7 @@ def test_mcp_response_parser_raises_on_error_payloads() -> None:
 
 
 def test_extract_sql_referenced_objects_ignores_from_inside_expressions() -> None:
-    from hyper.registry.object_filter import (
+    from hyperd.registry.object_filter import (
         extract_sql_referenced_objects,
         validate_sql_allowed_objects,
     )

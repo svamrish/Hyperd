@@ -6,9 +6,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from hyper.auth import UserContext
-from hyper.registry import TablePolicy
-from hyper.sandbox import DuckDBSandbox, SandboxConfig
+from hyperd.auth import UserContext
+from hyperd.registry import TablePolicy
+from hyperd.sandbox import DuckDBSandbox, SandboxConfig
 
 
 def _user(

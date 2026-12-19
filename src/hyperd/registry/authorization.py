@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from hyper.auth import UserContext
-from hyper.registry.models import SourceConfig
-from hyper.registry.object_filter import (
+from hyperd.auth import UserContext
+from hyperd.registry.models import SourceConfig
+from hyperd.registry.object_filter import (
     can_user_access_db_object,
     get_effective_db_roles,
 )

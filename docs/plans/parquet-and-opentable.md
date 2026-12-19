@@ -1,11 +1,12 @@
 # Parquet & Open Table Format Support Plan
 
 > **Status:** Planned (not yet implemented)  
-> **Scope:** `hyper.storage`, `hyper.registry`, and `hyper.sandbox`
+> **Scope:** `hyperd.storage`, `hyperd.registry`, and `hyperd.sandbox`  
+> **Superseded by:** [`rust-datafusion-architecture.md`](rust-datafusion-architecture.md) — hyperd is transitioning to a pure-Rust + Apache DataFusion architecture that incorporates and supersedes this Python-era plan.
 
 ## 1. Goals
 
-Extend **Hyper** to natively discover, govern, and query:
+Extend **hyperd** to natively discover, govern, and query:
 
 - **Apache Parquet** datasets — single files, directories, globs, Hive-style partitioned layouts, and cloud object storage (`s3://`, `gs://`, `az://`).
 - **Open Table Formats** — **Apache Iceberg** and **Delta Lake** first, with a pluggable abstraction that can later accommodate formats such as Apache Hudi or Apache Paimon.
@@ -20,18 +21,18 @@ All new sources must run under the same governance guarantees already provided f
 
 ---
 
-## 2. Current Baseline in Hyper
+## 2. Current Baseline in hyperd
 
-Hyper already contains several foundational building blocks that this plan builds on directly:
+hyperd already contains several foundational building blocks that this plan builds on directly:
 
 - **Core dependencies** ([`pyproject.toml`](../../pyproject.toml)): `duckdb>=1.2`, `pyarrow>=18`, `sqlglot>=26`, `pydantic>=2.10,<3`, and `pyyaml>=6.0,<7` are already installed.
-- **Isolated execution sandbox** ([`src/hyper/sandbox/duckdb.py`](../../src/hyper/sandbox/duckdb.py)):
+- **Isolated execution sandbox** ([`src/hyperd/sandbox/duckdb.py`](../../src/hyperd/sandbox/duckdb.py)):
   - `DuckDBSandbox` enforces `enable_external_access=False`, thread/memory limits, and timed query interruption (`SandboxConfig`).
   - `rewrite_and_validate_sql` blocks DDL/DML nodes (`Command`, `Copy`, `Attach`, `Drop`, `Insert`, `Update`, `Delete`), AST table functions (`ReadCSV`, `ReadParquet`), and function prefixes (`read_`, `parquet_`, `iceberg_`, `sqlite_`, `postgres_`).
   - Supports `TablePolicy` RLS filtering (failing closed with `1=0` when a claim is missing), role-based column masking, and zero-copy PyArrow output (`execute_timed_arrow`).
   - `_to_arrow_table` already supports reading a single local `.parquet` `Path` via `pyarrow.parquet.read_table`.
-- **Extensible connector registry** ([`src/hyper/registry/connectors/factory.py`](../../src/hyper/registry/connectors/factory.py)): `DefaultConnectorFactory` maps source types (`rest`, `mcp_http`, `dbhub`, `mcp_stdio`) to `SourceConnector` builders and supports Open/Closed registration via `register(source_type, builder)`.
-- **Registry, config & RBAC** ([`src/hyper/registry/unified.py`](../../src/hyper/registry/unified.py), [`models.py`](../../src/hyper/registry/models.py), [`config_loader.py`](../../src/hyper/registry/config_loader.py), [`object_filter.py`](../../src/hyper/registry/object_filter.py)): handle YAML `${VAR}` expansion, `db_config` merging, static schema projection, AST + regex SQL validation, defense-in-depth column stripping, and TTL result caching.
+- **Extensible connector registry** ([`src/hyperd/registry/connectors/factory.py`](../../src/hyperd/registry/connectors/factory.py)): `DefaultConnectorFactory` maps source types (`rest`, `mcp_http`, `dbhub`, `mcp_stdio`) to `SourceConnector` builders and supports Open/Closed registration via `register(source_type, builder)`.
+- **Registry, config & RBAC** ([`src/hyperd/registry/unified.py`](../../src/hyperd/registry/unified.py), [`models.py`](../../src/hyperd/registry/models.py), [`config_loader.py`](../../src/hyperd/registry/config_loader.py), [`object_filter.py`](../../src/hyperd/registry/object_filter.py)): handle YAML `${VAR}` expansion, `db_config` merging, static schema projection, AST + regex SQL validation, defense-in-depth column stripping, and TTL result caching.
 
 ### Current Gaps
 
@@ -48,13 +49,13 @@ Hyper already contains several foundational building blocks that this plan build
 ## 3. Core Architectural Principles
 
 1. **Zero-trust user SQL**  
-   Never enable `enable_external_access` in `DuckDBSandbox`, and never permit `read_parquet`, `iceberg_scan`, `delta_scan`, or other external table functions in user-submitted SQL. All storage access, catalog resolution, and file scanning run in trusted Hyper connector/storage code before governed datasets are registered in the sandbox.
+   Never enable `enable_external_access` in `DuckDBSandbox`, and never permit `read_parquet`, `iceberg_scan`, `delta_scan`, or other external table functions in user-submitted SQL. All storage access, catalog resolution, and file scanning run in trusted hyperd connector/storage code before governed datasets are registered in the sandbox.
 
 2. **Pushdown-first governance**  
    Translate `DbConfig` permitted columns and `TablePolicy` row filters into PyArrow / PyIceberg / Delta scan projections and filter predicates *before* reading data files or row groups. `DuckDBSandbox` then applies final SQL evaluation, masking, timeout enforcement, and defense-in-depth row/column scoping.
 
 3. **Optional dependency extras**  
-   Keep base `hyper` lightweight by shipping lakehouse/cloud dependencies as optional extras in `pyproject.toml`:
+   Keep base `hyperd` lightweight by shipping lakehouse/cloud dependencies as optional extras in `pyproject.toml`:
    - `parquet` / `cloud` — cloud object storage support (e.g., `fsspec`, `s3fs`, `gcsfs`, `adlfs`, or PyArrow native S3/GCS/Azure filesystem support).
    - `iceberg` — `pyiceberg>=0.8` (plus catalog/storage sub-extras as needed).
    - `delta` — `deltalake>=0.22`.
@@ -69,7 +70,7 @@ Hyper already contains several foundational building blocks that this plan build
 
 ### Phase 1 — Governed Parquet Support (Local & Object Storage)
 
-**Config & Models** (`src/hyper/registry/models.py`, `src/hyper/registry/config_loader.py`)
+**Config & Models** (`src/hyperd/registry/models.py`, `src/hyperd/registry/config_loader.py`)
 - Add optional Pydantic models:
   - `StorageConfig` (backend/region/endpoint, credentials via `${VAR}` expansion, `root_uri` / `allowed_prefixes`, TLS/anon options).
   - `TableLocationConfig` (URI/path, partitioning scheme such as `hive`, optional glob/format hints) — either as `tables: dict[str, TableLocationConfig]` on `SourceConfig` or `location` on `DbObjectConfig`.
@@ -77,11 +78,11 @@ Hyper already contains several foundational building blocks that this plan build
 - Add the new fields to `SourceConfig` and `_DB_CONNECTION_FIELDS` in `config_loader.py` so they work inline in `connections.yaml` or inside `db_config` files.
 - Support local files/directories, globs, Hive-style partitioned datasets, and cloud URIs (`s3://`, `gs://`, `az://`).
 
-**Storage & Path Confinement** (`src/hyper/storage/filesystem.py`)
+**Storage & Path Confinement** (`src/hyperd/storage/filesystem.py`)
 - Introduce `StorageResolver` wrapping `pyarrow.fs` (`LocalFileSystem`, `S3FileSystem`, `GcsFileSystem`, `AzureFileSystem`).
 - Enforce strict root-prefix confinement (`allowed_prefixes` and canonical path resolution) to block path traversal (`..`), symlinks escaping the configured root, and unauthorized bucket/prefix access.
 
-**Parquet Connector** (`src/hyper/registry/connectors/parquet.py`, `src/hyper/registry/connectors/factory.py`)
+**Parquet Connector** (`src/hyperd/registry/connectors/parquet.py`, `src/hyperd/registry/connectors/factory.py`)
 - Register `"parquet"` in `DefaultConnectorFactory`.
 - `probe()`: inspect Parquet footer metadata only (via `pyarrow.dataset.dataset` / `pyarrow.parquet.read_schema`, with zero data scans) to populate `cached_schema`, unless `db_schema.has_static_schema` is true.
 - Expose `search_objects` and `execute_sql` tools compatible with `AllowBlockToolFilter` and `RoleBasedToolAuthorizer`.
@@ -91,25 +92,25 @@ Hyper already contains several foundational building blocks that this plan build
   3. Build a `pyarrow.dataset.Scanner` with projection and predicate pushdown, enforcing `ScanLimitsConfig`.
   4. Register the scoped dataset in a per-request `DuckDBSandbox`, apply masking and timed execution, and return governed rows.
 
-**Sandbox & SQL Validator Updates** (`src/hyper/registry/object_filter.py`, `src/hyper/sandbox/duckdb.py`)
+**Sandbox & SQL Validator Updates** (`src/hyperd/registry/object_filter.py`, `src/hyperd/sandbox/duckdb.py`)
 - Add `"duckdb"` to the dialect tuple in `_extract_sql_referenced_objects_ast`.
 - Add `"delta_"` (alongside `"iceberg_"` and `"parquet_"`) to `_FORBIDDEN_FUNC_PREFIXES` in `duckdb.py`.
 - Extend `_to_arrow_table` / `load_and_scope_dataset` to accept `pyarrow.dataset.Dataset` and `pyarrow.RecordBatchReader` with optional column projection, filter pushdown, and `max_scan_rows` / `max_scan_bytes` settings on `SandboxConfig`.
 
 ### Phase 2 — Open Table Format Abstraction & Apache Iceberg Support
 
-**Protocol Layer** (`src/hyper/registry/lakehouse/protocols.py`)
+**Protocol Layer** (`src/hyperd/registry/lakehouse/protocols.py`)
 - Define format-agnostic `OpenTableCatalog` and `OpenTableHandle` protocols:
   - `list_tables()`
   - `get_schema(table_name)`
   - `resolve_snapshot(table_name, snapshot_id=None, as_of_timestamp=None)`
   - `scan_to_arrow(table_name, columns, row_filter, snapshot, limits)`
-- Build a shared `OpenTableSourceConnector` (`src/hyper/registry/connectors/opentable.py`) that reuses the same governed SQL pipeline across Iceberg, Delta, and future formats (Hudi, Paimon).
+- Build a shared `OpenTableSourceConnector` (`src/hyperd/registry/connectors/opentable.py`) that reuses the same governed SQL pipeline across Iceberg, Delta, and future formats (Hudi, Paimon).
 
-**Iceberg Backend** (`src/hyper/registry/lakehouse/iceberg.py`, `factory.py`)
+**Iceberg Backend** (`src/hyperd/registry/lakehouse/iceberg.py`, `factory.py`)
 - Register `"iceberg"` in `DefaultConnectorFactory`.
 - Support catalog types: `rest`, `glue`, `hms`, `sql`, `nessie`, and `polaris`, with `${VAR}` auth credential expansion.
-- Discover schemas directly from Iceberg table metadata, mapping primitive and nested Iceberg types to Hyper schema entries.
+- Discover schemas directly from Iceberg table metadata, mapping primitive and nested Iceberg types to hyperd schema entries.
 - Support snapshot and time-travel resolution (`snapshot_id` or `as_of_timestamp`), gated by an optional role list (e.g., `allow_time_travel_roles`).
 - Push down `DbConfig` permitted columns to PyIceberg `selected_fields` and `TablePolicy` RLS claims to PyIceberg `row_filter` expressions for manifest/partition pruning and column projection.
 - Support Iceberg v2 positional and equality delete files cleanly during scans.
@@ -117,7 +118,7 @@ Hyper already contains several foundational building blocks that this plan build
 
 ### Phase 3 — Delta Lake Support & Multi-Table / Federated Governance
 
-**Delta Backend** (`src/hyper/registry/lakehouse/delta.py`, `factory.py`)
+**Delta Backend** (`src/hyperd/registry/lakehouse/delta.py`, `factory.py`)
 - Register `"delta"` in `DefaultConnectorFactory`.
 - Support direct storage paths (`s3://`, `gs://`, `az://`, local) and catalog-resolved tables via `deltalake` (`delta-rs`).
 - Support time travel by `version` or `timestamp` (subject to the same role gating as Iceberg).
@@ -226,21 +227,21 @@ sources:
 | Area | Path | Change |
 | --- | --- | --- |
 | Packaging | `pyproject.toml` | Add optional extras: `parquet`/`cloud`, `iceberg`, `delta`, `lakehouse` |
-| Storage | `src/hyper/storage/__init__.py` | New package export |
-| Storage | `src/hyper/storage/filesystem.py` | New `StorageResolver` wrapping `pyarrow.fs` with prefix confinement |
-| Lakehouse | `src/hyper/registry/lakehouse/__init__.py` | New package export |
-| Lakehouse | `src/hyper/registry/lakehouse/protocols.py` | New `OpenTableCatalog` / `OpenTableHandle` protocols |
-| Lakehouse | `src/hyper/registry/lakehouse/iceberg.py` | New PyIceberg backend |
-| Lakehouse | `src/hyper/registry/lakehouse/delta.py` | New `deltalake` (`delta-rs`) backend |
-| Connectors | `src/hyper/registry/connectors/parquet.py` | New Parquet `SourceConnector` |
-| Connectors | `src/hyper/registry/connectors/opentable.py` | New shared `OpenTableSourceConnector` |
-| Connectors | `src/hyper/registry/connectors/factory.py` | Register `"parquet"`, `"iceberg"`, `"delta"` |
-| Registry | `src/hyper/registry/models.py` | Add `StorageConfig`, `TableLocationConfig`, `CatalogConfig`, `ScanLimitsConfig`, optional `SourceConfig` fields |
-| Registry | `src/hyper/registry/config_loader.py` | Add new lakehouse/storage fields to `_DB_CONNECTION_FIELDS` |
-| Registry | `src/hyper/registry/object_filter.py` | Add `"duckdb"` dialect to `_extract_sql_referenced_objects_ast` |
-| Registry | `src/hyper/registry/protocols.py` | Optional Arrow-native connector capability |
-| Registry | `src/hyper/registry/unified.py` | Snapshot-aware cache keys, optional `call_tool_arrow`, federated sandbox helper |
-| Sandbox | `src/hyper/sandbox/duckdb.py` | Accept `pa.dataset.Dataset` / `pa.RecordBatchReader` with pushdown & scan limits; block `delta_` prefix |
+| Storage | `src/hyperd/storage/__init__.py` | New package export |
+| Storage | `src/hyperd/storage/filesystem.py` | New `StorageResolver` wrapping `pyarrow.fs` with prefix confinement |
+| Lakehouse | `src/hyperd/registry/lakehouse/__init__.py` | New package export |
+| Lakehouse | `src/hyperd/registry/lakehouse/protocols.py` | New `OpenTableCatalog` / `OpenTableHandle` protocols |
+| Lakehouse | `src/hyperd/registry/lakehouse/iceberg.py` | New PyIceberg backend |
+| Lakehouse | `src/hyperd/registry/lakehouse/delta.py` | New `deltalake` (`delta-rs`) backend |
+| Connectors | `src/hyperd/registry/connectors/parquet.py` | New Parquet `SourceConnector` |
+| Connectors | `src/hyperd/registry/connectors/opentable.py` | New shared `OpenTableSourceConnector` |
+| Connectors | `src/hyperd/registry/connectors/factory.py` | Register `"parquet"`, `"iceberg"`, `"delta"` |
+| Registry | `src/hyperd/registry/models.py` | Add `StorageConfig`, `TableLocationConfig`, `CatalogConfig`, `ScanLimitsConfig`, optional `SourceConfig` fields |
+| Registry | `src/hyperd/registry/config_loader.py` | Add new lakehouse/storage fields to `_DB_CONNECTION_FIELDS` |
+| Registry | `src/hyperd/registry/object_filter.py` | Add `"duckdb"` dialect to `_extract_sql_referenced_objects_ast` |
+| Registry | `src/hyperd/registry/protocols.py` | Optional Arrow-native connector capability |
+| Registry | `src/hyperd/registry/unified.py` | Snapshot-aware cache keys, optional `call_tool_arrow`, federated sandbox helper |
+| Sandbox | `src/hyperd/sandbox/duckdb.py` | Accept `pa.dataset.Dataset` / `pa.RecordBatchReader` with pushdown & scan limits; block `delta_` prefix |
 | Examples | `examples/connections.yaml`, `examples/db_configs/` | Add Parquet, Iceberg, and Delta example configs |
 | Tests | `tests/test_parquet_connector.py` | Offline Parquet unit & governance tests |
 | Tests | `tests/test_iceberg_connector.py` | Offline SQLite-catalog PyIceberg tests |

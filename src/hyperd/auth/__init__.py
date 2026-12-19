@@ -1,5 +1,5 @@
-from hyper.auth.context import UserContext
-from hyper.auth.jwt import (
+from hyperd.auth.context import UserContext
+from hyperd.auth.jwt import (
     DEFAULT_JWT_SECRET,
     JWT_ALGORITHM,
     JWT_SECRET,

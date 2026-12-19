@@ -6,9 +6,9 @@ from typing import Any
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
-from hyper.auth import UserContext
-from hyper.registry.connectors.base import BaseMcpConnector
-from hyper.registry.models import ProbeResult
+from hyperd.auth import UserContext
+from hyperd.registry.connectors.base import BaseMcpConnector
+from hyperd.registry.models import ProbeResult
 
 
 class McpSseConnector(BaseMcpConnector):

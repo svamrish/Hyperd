@@ -4,13 +4,13 @@ from collections.abc import Callable
 
 import httpx
 
-from hyper.registry.authorization import AllowBlockToolFilter
-from hyper.registry.connectors.mcp_sse import McpSseConnector
-from hyper.registry.connectors.mcp_stdio import McpStdioConnector
-from hyper.registry.connectors.rest import RestSourceConnector
-from hyper.registry.mcp_parsing import JsonMcpResponseParser, SearchObjectsSchemaExtractor
-from hyper.registry.models import SourceConfig
-from hyper.registry.protocols import (
+from hyperd.registry.authorization import AllowBlockToolFilter
+from hyperd.registry.connectors.mcp_sse import McpSseConnector
+from hyperd.registry.connectors.mcp_stdio import McpStdioConnector
+from hyperd.registry.connectors.rest import RestSourceConnector
+from hyperd.registry.mcp_parsing import JsonMcpResponseParser, SearchObjectsSchemaExtractor
+from hyperd.registry.models import SourceConfig
+from hyperd.registry.protocols import (
     McpResponseParser,
     SchemaExtractor,
     SourceConnector,

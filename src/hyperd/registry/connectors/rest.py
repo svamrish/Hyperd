@@ -5,8 +5,8 @@ from typing import Any
 
 import httpx
 
-from hyper.auth import UserContext
-from hyper.registry.models import ProbeResult, SourceConfig
+from hyperd.auth import UserContext
+from hyperd.registry.models import ProbeResult, SourceConfig
 
 
 class RestSourceConnector:

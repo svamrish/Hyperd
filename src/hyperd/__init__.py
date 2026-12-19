@@ -1,4 +1,4 @@
-from hyper.auth import (
+from hyperd.auth import (
     DEFAULT_JWT_SECRET,
     JWT_ALGORITHM,
     JWT_SECRET,
@@ -7,7 +7,7 @@ from hyper.auth import (
     UserContext,
     decode_jwt_token,
 )
-from hyper.registry import (
+from hyperd.registry import (
     AllowBlockToolFilter,
     BaseMcpConnector,
     ColumnConfig,
@@ -36,7 +36,7 @@ from hyper.registry import (
     YamlConfigLoader,
     expand_env_vars,
 )
-from hyper.sandbox import DuckDBSandbox, SandboxConfig
+from hyperd.sandbox import DuckDBSandbox, SandboxConfig
 
 __all__ = [
     "AllowBlockToolFilter",

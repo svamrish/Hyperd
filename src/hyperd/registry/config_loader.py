@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from hyper.registry.models import ConnectionsFile, DbConfig
+from hyperd.registry.models import ConnectionsFile, DbConfig
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 

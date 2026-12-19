@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 
 class UserContext(BaseModel, frozen=True):
-    """Immutable authenticated caller context used across Hyper governance layers."""
+    """Immutable authenticated caller context used across hyperd governance layers."""
 
     user_id: str
     tenant_id: str

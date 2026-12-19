@@ -7,7 +7,7 @@ import httpx
 import jwt
 import pytest
 
-from hyper.auth import (
+from hyperd.auth import (
     AuthenticationError,
     JWT_ALGORITHM,
     JWT_SECRET,
@@ -15,7 +15,7 @@ from hyper.auth import (
     UserContext,
     decode_jwt_token,
 )
-from hyper.auth.fastapi import get_current_user, make_jwt_dependency
+from hyperd.auth.fastapi import get_current_user, make_jwt_dependency
 
 TEST_SECRET = "super-secret-test-signing-key-32-bytes-min"
 

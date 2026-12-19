@@ -6,9 +6,9 @@ from typing import Any
 
 from mcp import ClientSession
 
-from hyper.registry.models import SourceConfig
-from hyper.registry.object_filter import filter_schema_objects, get_configured_object_names
-from hyper.registry.protocols import McpResponseParser
+from hyperd.registry.models import SourceConfig
+from hyperd.registry.object_filter import filter_schema_objects, get_configured_object_names
+from hyperd.registry.protocols import McpResponseParser
 
 logger = logging.getLogger(__name__)
 

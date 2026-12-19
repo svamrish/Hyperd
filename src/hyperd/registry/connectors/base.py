@@ -5,11 +5,11 @@ from typing import Any
 
 from mcp import ClientSession
 
-from hyper.auth import UserContext
-from hyper.registry.authorization import AllowBlockToolFilter
-from hyper.registry.mcp_parsing import JsonMcpResponseParser, SearchObjectsSchemaExtractor
-from hyper.registry.models import ProbeResult, SourceConfig
-from hyper.registry.protocols import McpResponseParser, SchemaExtractor, ToolFilter
+from hyperd.auth import UserContext
+from hyperd.registry.authorization import AllowBlockToolFilter
+from hyperd.registry.mcp_parsing import JsonMcpResponseParser, SearchObjectsSchemaExtractor
+from hyperd.registry.models import ProbeResult, SourceConfig
+from hyperd.registry.protocols import McpResponseParser, SchemaExtractor, ToolFilter
 
 
 class BaseMcpConnector(ABC):

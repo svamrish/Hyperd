@@ -5,7 +5,7 @@ import os
 
 import jwt
 
-from hyper.auth.context import UserContext
+from hyperd.auth.context import UserContext
 
 DEFAULT_JWT_SECRET = "change-me-in-production"
 JWT_SECRET = os.getenv("JWT_SECRET", DEFAULT_JWT_SECRET)

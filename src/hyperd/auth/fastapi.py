@@ -5,8 +5,8 @@ from collections.abc import Callable
 from fastapi import HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from hyper.auth.context import UserContext
-from hyper.auth.jwt import AuthenticationError, JwtAuthenticator
+from hyperd.auth.context import UserContext
+from hyperd.auth.jwt import AuthenticationError, JwtAuthenticator
 
 security = HTTPBearer()
 
