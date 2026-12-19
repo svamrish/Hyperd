@@ -1,13 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/auth",
-    "crates/config",
-    "crates/policy",
+    "crates/core",
     "crates/engine",
-    "crates/storage",
     "crates/connectors",
-    "crates/registry",
     "crates/server",
 ]
 
@@ -20,13 +16,9 @@ repository = "https://github.com/svamrish/hyperd"
 description = "Single governed MCP endpoint unifying relational databases, APIs, network file shares, filesystems, and lakehouse data with RBAC, row/column security, and Apache DataFusion"
 
 [workspace.dependencies]
-hyperd-auth = { path = "crates/auth" }
-hyperd-config = { path = "crates/config" }
-hyperd-policy = { path = "crates/policy" }
+hyperd-core = { path = "crates/core" }
 hyperd-engine = { path = "crates/engine" }
-hyperd-storage = { path = "crates/storage" }
 hyperd-connectors = { path = "crates/connectors" }
-hyperd-registry = { path = "crates/registry" }
 hyperd-server = { path = "crates/server" }
 
 [workspace.lints.rust]

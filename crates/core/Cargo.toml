@@ -1,6 +1,6 @@
 [package]
-name = "hyperd-auth"
-description = "Immutable UserContext, JWT verification, and fail-closed claim helpers for hyperd"
+name = "hyperd-core"
+description = "Identity, configuration, and governance policy (RBAC, SQL guardrails, row/column policy) for hyperd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

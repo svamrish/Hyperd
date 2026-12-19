@@ -8,10 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-hyperd-auth.workspace = true
-hyperd-config.workspace = true
-hyperd-policy.workspace = true
-hyperd-storage.workspace = true
+hyperd-core.workspace = true
 hyperd-engine.workspace = true
 
 [lints]

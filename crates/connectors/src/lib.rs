@@ -14,7 +14,7 @@ mod tests {
     #[test]
     fn crate_name_matches_package() {
         assert_eq!(CRATE_NAME, env!("CARGO_PKG_NAME"));
-        assert_eq!(hyperd_storage::CRATE_NAME, "hyperd-storage");
+        assert_eq!(hyperd_core::CRATE_NAME, "hyperd-core");
         assert_eq!(hyperd_engine::CRATE_NAME, "hyperd-engine");
     }
 }

@@ -54,7 +54,7 @@ mod tests {
     fn version_flag_prints_binary_and_version() {
         let out = format_output(&["--version".to_owned()]).expect("version output");
         assert_eq!(out, format!("hyperd {}", env!("CARGO_PKG_VERSION")));
-        assert_eq!(hyperd_registry::CRATE_NAME, "hyperd-registry");
+        assert_eq!(hyperd_core::CRATE_NAME, "hyperd-core");
     }
 
     #[test]

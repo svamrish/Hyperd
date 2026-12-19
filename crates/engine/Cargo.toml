@@ -1,6 +1,6 @@
 [package]
 name = "hyperd-engine"
-description = "Hardened per-request Apache DataFusion engine and GovernedTableProvider for hyperd"
+description = "Hardened per-request Apache DataFusion engine, GovernedTableProvider, and confined storage for hyperd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-hyperd-auth.workspace = true
-hyperd-config.workspace = true
-hyperd-policy.workspace = true
+hyperd-core.workspace = true
 
 [lints]
 workspace = true
