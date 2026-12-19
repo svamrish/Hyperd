@@ -1,0 +1,70 @@
+# Example database connection, static schema & hierarchical RBAC configuration.
+# Linked from `connections.yaml` via `db_config: db_configs/example_db.yaml`.
+#
+# Role inheritance (most specific non-empty list wins; omitted/empty inherits parent):
+#   database.allowed_roles  ->  object.allowed_roles  ->  column.allowed_roles
+#
+# Behavior:
+#   - When `objects` is empty: auto-discovery runs via `search_objects`.
+#   - When `objects` defines tables/views AND columns: startup `search_objects` probing
+#     is skipped and the discovery tool is hidden; SQL queries are restricted strictly
+#     to the configured objects and role-permitted columns.
+
+type: mcp_stdio
+command: "npx"
+args:
+  - "-y"
+  - "-q"
+  - "@bytebase/dbhub"
+  - "--transport=stdio"
+  - "--dsn=postgresql://readonly_user:${PG_PASSWORD}@localhost:5432/analytics"
+timeout_sec: 30
+persistent_session: true
+cache_schema: true
+
+database: analytics
+default_schema: public
+allowed_roles: ["admin", "finance_analyst", "viewer"]
+allow_tools: ["search_objects", "execute_sql"]
+tool_permissions:
+  search_objects: ["admin", "finance_analyst", "viewer"]
+  execute_sql: ["admin", "finance_analyst", "viewer"]
+
+objects:
+  - name: sales_summary
+    schema: public
+    type: view
+    description: "Aggregated regional sales view"
+    columns:
+      - name: order_id
+        type: text
+        description: "Unique order identifier"
+      - name: tenant_id
+        type: text
+        description: "Owning tenant identifier"
+      - name: region
+        type: text
+        description: "Sales region"
+      - name: amount
+        type: numeric
+        description: "Order total"
+      - name: margin
+        type: numeric
+        description: "Gross margin (restricted to admin and finance_analyst)"
+        allowed_roles: ["admin", "finance_analyst"]
+
+  - name: audit_events
+    schema: public
+    type: table
+    description: "Internal security audit trail"
+    allowed_roles: ["admin"]
+    columns:
+      - name: event_id
+        type: integer
+        description: "Unique audit event identifier"
+      - name: actor
+        type: text
+        description: "User who triggered the event"
+      - name: action
+        type: text
+        description: "Action performed"

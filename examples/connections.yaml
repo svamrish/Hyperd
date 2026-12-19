@@ -1,0 +1,24 @@
+# Example Hyper connections configuration.
+# Demonstrates linking a database governance schema via `db_config`,
+# plus an inline REST source with row-level filtering and column redaction policies.
+
+sources:
+  - id: analytics_db
+    name: "Analytics Warehouse"
+    db_config: "db_configs/example_db.yaml"
+
+  - id: billing_api
+    name: "Billing Service API"
+    type: rest
+    base_url: "https://api.example.com"
+    endpoint: "/v1/invoices"
+    method: GET
+    timeout_sec: 15
+    allowed_roles: ["admin", "finance_analyst"]
+    policies:
+      fetch:
+        row_filter_column: tenant_id
+        row_filter_claim: tenant_id
+        masked_columns:
+          finance_analyst: ["tax_id"]
+          viewer: ["tax_id", "account_number"]
