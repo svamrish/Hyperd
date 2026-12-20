@@ -176,23 +176,43 @@ impl UnifiedRegistry {
     }
 
     async fn probe_source(&self, src: &SourceConfig) {
-        let connector = self
+        let existing = self
             .connectors
             .read()
             .ok()
             .and_then(|map| map.get(&src.id).cloned());
-        let Some(connector) = connector else {
-            if let Ok(mut st) = self.state.write() {
-                st.degraded_sources.insert(
-                    src.id.clone(),
-                    format!(
-                        "No connector registered for source type '{}'",
-                        src.source_type
-                    ),
-                );
-                st.discovered_tools.insert(src.id.clone(), Vec::new());
-            }
-            return;
+
+        let connector = match existing {
+            Some(c) => c,
+            None => match hyperd_connectors::build_connector(src, self.engine_config.clone()).await
+            {
+                Ok(Some(built)) => {
+                    self.register_connector(src.id.clone(), Arc::clone(&built));
+                    built
+                }
+                Ok(None) => {
+                    if let Ok(mut st) = self.state.write() {
+                        st.degraded_sources.insert(
+                            src.id.clone(),
+                            format!(
+                                "No connector registered for source type '{}'",
+                                src.source_type
+                            ),
+                        );
+                        st.discovered_tools.insert(src.id.clone(), Vec::new());
+                    }
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    warn!(source_id = %src.id, error = %msg, "connector initialization failed");
+                    if let Ok(mut st) = self.state.write() {
+                        st.degraded_sources.insert(src.id.clone(), msg);
+                        st.discovered_tools.insert(src.id.clone(), Vec::new());
+                    }
+                    return;
+                }
+            },
         };
 
         match connector.probe().await {

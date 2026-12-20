@@ -218,7 +218,7 @@ MCP Client (LLM / Agent / App)
 - Implement `hyperd` CLI (`serve`, `validate`, `doctor`) with `rmcp` over both **Streamable HTTP** (Axum JWT middleware) and **`stdio`**.
 - Port `test_sandbox.py` and add end-to-end `rmcp` client tests over both transports.
 
-### Phase 3 — Core Data Source Connectors (`hyperd-engine::storage`, `hyperd-connectors`)
+### Phase 3 — Core Data Source Connectors (`hyperd-engine::storage`, `hyperd-connectors`) (✅ complete)
 - Build `ConfinedObjectStore` (canonical root-prefix confinement, traversal/symlink protection, scan limits).
 - Add **Local FS & mounted network file share** connectors (Parquet, CSV, JSON/NDJSON + `list_files` / `read_file`).
 - Add **REST / HTTP API** connector (`reqwest` -> Arrow `RecordBatch`, dynamic tool registration).

@@ -94,6 +94,31 @@ impl HyperdMcpServer {
                     "required": ["sql"]
                 }),
             ),
+            make_tool(
+                "list_files",
+                "List governed files inside an authorized filesystem or mounted file-share source.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "Target file/share source ID" },
+                        "prefix": { "type": "string", "description": "Optional relative directory prefix" }
+                    },
+                    "required": ["source_id"]
+                }),
+            ),
+            make_tool(
+                "read_file",
+                "Read a governed file from an authorized filesystem or mounted file-share source.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "Target file/share source ID" },
+                        "path": { "type": "string", "description": "Relative path within the confined storage root" },
+                        "max_bytes": { "type": "integer", "description": "Optional byte cap" }
+                    },
+                    "required": ["source_id", "path"]
+                }),
+            ),
         ]
     }
 }
@@ -216,6 +241,32 @@ impl ServerHandler for HyperdMcpServer {
                         );
                         Err(registry_err_to_mcp(err))
                     }
+                }
+            }
+            "list_files" => {
+                let source_id = args
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpError::invalid_params("Missing required 'source_id' string.", None)
+                    })?;
+                let qualified = format!("{source_id}__list_files");
+                match self.registry.call_tool(&qualified, &args, &user).await {
+                    Ok(res) => json_tool_result(&res),
+                    Err(err) => Err(registry_err_to_mcp(err)),
+                }
+            }
+            "read_file" => {
+                let source_id = args
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpError::invalid_params("Missing required 'source_id' string.", None)
+                    })?;
+                let qualified = format!("{source_id}__read_file");
+                match self.registry.call_tool(&qualified, &args, &user).await {
+                    Ok(res) => json_tool_result(&res),
+                    Err(err) => Err(registry_err_to_mcp(err)),
                 }
             }
             qualified if qualified.contains("__") => {

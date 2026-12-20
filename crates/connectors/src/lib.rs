@@ -1,8 +1,17 @@
-//! Source connector abstractions and in-memory test connector for `hyperd`.
+//! Feature-gated source connectors for `hyperd`.
 //!
-//! Planned Phase 3–4 scope: feature-gated adapters for relational databases, REST/HTTP APIs,
-//! upstream MCP servers, local filesystems & mounted file shares, Apache Parquet,
-//! Apache Iceberg, and Delta Lake.
+//! Includes [`FileShareConnector`] (`files`), [`RestConnector`] (`rest`),
+//! [`SqlConnector`] (`db-sqlite` / `db-postgres`), [`McpUpstreamConnector`] (`mcp-upstream`),
+//! and [`MemoryConnector`] for in-memory/test datasets.
+
+#[cfg(feature = "files")]
+pub mod files;
+#[cfg(feature = "mcp-upstream")]
+pub mod mcp_upstream;
+#[cfg(feature = "rest")]
+pub mod rest;
+#[cfg(any(feature = "db-sqlite", feature = "db-postgres"))]
+pub mod sql;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -69,7 +78,6 @@ pub trait SourceConnector: Send + Sync {
     ) -> Result<QueryResult, ConnectorError>;
 
     /// Optional DataFusion [`TableProvider`]s exposed by this source for federated SQL queries.
-    /// Keys are logical table names (registered as `<source_id>_<table>` or `<table>`).
     fn table_providers(&self) -> BTreeMap<String, Arc<dyn TableProvider>> {
         BTreeMap::new()
     }
@@ -82,6 +90,41 @@ pub trait SourceConnector: Send + Sync {
     /// Release underlying connections/resources cleanly.
     async fn close(&self) -> Result<(), ConnectorError> {
         Ok(())
+    }
+}
+
+/// Instantiate the built-in connector matching `source.source_type`, if supported and enabled.
+pub async fn build_connector(
+    source: &SourceConfig,
+    engine_config: EngineConfig,
+) -> Result<Option<Arc<dyn SourceConnector>>, ConnectorError> {
+    match source.source_type.as_str() {
+        #[cfg(feature = "files")]
+        "files" | "filesystem" | "share" | "parquet" => {
+            let conn = files::FileShareConnector::new(source.clone(), engine_config)?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "rest")]
+        "rest" => {
+            let conn = rest::RestConnector::new(source.clone(), engine_config)?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "db-sqlite")]
+        "sqlite" => {
+            let conn = sql::SqlConnector::connect(source.clone(), engine_config).await?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "db-postgres")]
+        "postgres" | "postgresql" => {
+            let conn = sql::SqlConnector::connect(source.clone(), engine_config).await?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "mcp-upstream")]
+        "mcp_stdio" | "mcp_http" | "dbhub" => {
+            let conn = mcp_upstream::McpUpstreamConnector::new(source.clone())?;
+            Ok(Some(Arc::new(conn)))
+        }
+        _ => Ok(None),
     }
 }
 
