@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["files", "rest", "db-sqlite", "db-postgres", "mcp-upstream", "lakehouse"]
+default = ["files", "rest", "db-sqlite", "db-postgres", "mcp-upstream"]
 files = []
 rest = ["dep:reqwest"]
 db-sqlite = ["dep:sqlx", "sqlx/sqlite"]

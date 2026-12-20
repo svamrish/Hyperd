@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use hyperd_connectors::ExtensionRegistry;
 use hyperd_core::auth::{JwtAuthenticator, UserContext};
 use hyperd_core::config::ConfigLoader;
 use hyperd_server::{HttpServerState, HyperdMcpServer, UnifiedRegistry, build_router};
@@ -66,6 +67,15 @@ enum Command {
         /// Log output format (`pretty` or `json` for structured production audit logs).
         #[arg(long, value_enum, env = "HYPERD_LOG_FORMAT", default_value_t = LogFormat::Pretty)]
         log_format: LogFormat,
+
+        /// Opt-in extensions to activate at launch (e.g. `--enable lakehouse`).
+        /// Can be specified multiple times or comma-delimited via HYPERD_EXTENSIONS.
+        #[arg(long = "enable", env = "HYPERD_EXTENSIONS", value_delimiter = ',')]
+        enable: Vec<String>,
+
+        /// Role required to access `/admin/*` live configuration endpoints.
+        #[arg(long, env = "HYPERD_ADMIN_ROLE", default_value = "admin")]
+        admin_role: String,
     },
 
     /// Validate connections.yaml, ${VAR} expansion, db_config merging, and source IDs.
@@ -80,6 +90,10 @@ enum Command {
         /// Path to connections.yaml configuration file.
         #[arg(long, short, default_value = "connections.yaml")]
         config: PathBuf,
+
+        /// Opt-in extensions to activate (e.g. `--enable lakehouse`).
+        #[arg(long = "enable", env = "HYPERD_EXTENSIONS", value_delimiter = ',')]
+        enable: Vec<String>,
     },
 }
 
@@ -139,12 +153,13 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Doctor { config } => {
+        Command::Doctor { config, enable } => {
             init_tracing(true, LogFormat::Pretty);
             let loaded = ConfigLoader::new(&config)
                 .load()
                 .with_context(|| format!("Failed to load '{}'", config.display()))?;
-            let registry = UnifiedRegistry::new(loaded);
+            let extensions = build_extensions(&loaded.extensions, &enable)?;
+            let registry = UnifiedRegistry::new(loaded).with_extensions(extensions);
             registry.startup().await;
             let statuses = registry.get_sources_status();
             println!(
@@ -164,13 +179,20 @@ async fn main() -> Result<()> {
             stdio_roles,
             stdio_token,
             log_format,
+            enable,
+            admin_role,
         } => {
             init_tracing(matches!(transport, Transport::Stdio), log_format);
             let loaded = ConfigLoader::new(&config)
                 .load()
                 .with_context(|| format!("Failed to load '{}'", config.display()))?;
-            let registry = Arc::new(UnifiedRegistry::new(loaded));
+            let extensions = build_extensions(&loaded.extensions, &enable)?;
+            let enabled_exts = extensions.enabled_names();
+            let registry = Arc::new(UnifiedRegistry::new(loaded).with_extensions(extensions));
             registry.startup().await;
+            if !enabled_exts.is_empty() {
+                info!(extensions = ?enabled_exts, "activated extensions");
+            }
 
             match transport {
                 Transport::Http => {
@@ -183,10 +205,9 @@ async fn main() -> Result<()> {
                     );
                     let cancel = CancellationToken::new();
                     let router = build_router(
-                        HttpServerState {
-                            registry: Arc::clone(&registry),
-                            authenticator,
-                        },
+                        HttpServerState::new(Arc::clone(&registry), authenticator)
+                            .with_admin_role(admin_role)
+                            .with_config_path(config),
                         cancel.clone(),
                     );
 
@@ -226,6 +247,19 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn build_extensions(config_exts: &[String], cli_exts: &[String]) -> Result<ExtensionRegistry> {
+    let mut reg = ExtensionRegistry::new();
+    for name in config_exts.iter().chain(cli_exts.iter()) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        reg.enable_by_name(trimmed)
+            .with_context(|| format!("Failed to activate extension '{trimmed}'"))?;
+    }
+    Ok(reg)
 }
 
 fn resolve_stdio_user(
@@ -282,14 +316,17 @@ mod tests {
             "stdio",
             "--config",
             "examples/connections.yaml",
+            "--enable",
+            "lakehouse",
         ])
         .expect("parse serve");
         assert!(matches!(
             cli.command,
             Command::Serve {
                 transport: Transport::Stdio,
+                ref enable,
                 ..
-            }
+            } if enable == &vec!["lakehouse".to_owned()]
         ));
         assert_eq!(hyperd_core::CRATE_NAME, "hyperd-core");
     }

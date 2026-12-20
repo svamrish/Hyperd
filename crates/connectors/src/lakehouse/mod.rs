@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use futures::{StreamExt, TryStreamExt};
 use hyperd_core::auth::UserContext;
 use hyperd_core::config::SourceConfig;
-use hyperd_core::policy::{can_access_column, match_db_object};
+use hyperd_core::policy::{can_access_column, extract_referenced_objects, match_db_object};
 use hyperd_engine::coercion::coerce_batches;
 use hyperd_engine::storage::ConfinedObjectStore;
 use hyperd_engine::{EngineConfig, EngineError, GovernedEngine, QueryResult};
@@ -86,18 +87,51 @@ pub fn check_time_travel_authorized(
     Ok(())
 }
 
-/// Read a set of relative Parquet paths from a [`ConfinedObjectStore`] into a DataFusion
-/// [`TableProvider`], preserving zero-trust confinement and scan limits.
+/// Return the subset of configured table names referenced by `sql`, falling back to all
+/// configured tables if AST extraction cannot narrow the set.
+pub(crate) fn select_referenced_tables(sql: &str, source: &SourceConfig) -> Vec<String> {
+    let referenced = extract_referenced_objects(sql, source.sql_dialect).unwrap_or_default();
+    if referenced.is_empty() {
+        return source.tables.keys().cloned().collect();
+    }
+    let matched: Vec<String> = source
+        .tables
+        .keys()
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            referenced.contains(&lower)
+                || referenced
+                    .iter()
+                    .any(|r| r.rsplit_once('.').is_some_and(|(_, short)| short == lower))
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        source.tables.keys().cloned().collect()
+    } else {
+        matched
+    }
+}
+
+/// Read a set of relative Parquet paths from a [`ConfinedObjectStore`] concurrently (up to 8
+/// in flight) into a DataFusion [`TableProvider`], preserving zero-trust confinement and scan limits.
 pub async fn load_parquet_paths_from_store(
     store: &ConfinedObjectStore,
     rel_paths: &[String],
 ) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+    let file_buffers: Vec<Vec<u8>> = futures::stream::iter(rel_paths.iter().cloned())
+        .map(|rel| async move {
+            store
+                .read_bytes(&rel, None)
+                .await
+                .map_err(|e| ConnectorError::Other(e.to_string()))
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await?;
+
     let mut batches = Vec::new();
-    for rel in rel_paths {
-        let bytes = store
-            .read_bytes(rel, None)
-            .await
-            .map_err(|e| ConnectorError::Other(e.to_string()))?;
+    for bytes in file_buffers {
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
             .map_err(EngineError::Parquet)?
             .build()

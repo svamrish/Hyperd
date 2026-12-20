@@ -1,3 +1,5 @@
+#![cfg(feature = "lakehouse")]
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
@@ -7,7 +9,7 @@ use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
-use hyperd_connectors::build_connector;
+use hyperd_connectors::{ExtensionRegistry, build_connector, build_connector_with_extensions};
 use hyperd_core::auth::UserContext;
 use hyperd_core::config::{SourceConfig, StorageConfig, TableLocationConfig, TablePolicy};
 use hyperd_engine::EngineConfig;
@@ -195,7 +197,16 @@ async fn delta_lake_connector_time_travel_role_gating_rls_and_snapshot_key() {
         },
     );
 
-    let conn = build_connector(&src, EngineConfig::default())
+    // Without the lakehouse extension activated, delta sources must be rejected cleanly.
+    assert!(
+        build_connector(&src, EngineConfig::default())
+            .await
+            .is_err()
+    );
+
+    let mut exts = ExtensionRegistry::new();
+    exts.enable_by_name("lakehouse").expect("enable lakehouse");
+    let conn = build_connector_with_extensions(&src, EngineConfig::default(), &exts)
         .await
         .expect("build")
         .expect("some");
@@ -355,7 +366,16 @@ async fn iceberg_connector_snapshots_time_travel_and_rls() {
         },
     );
 
-    let conn = build_connector(&src, EngineConfig::default())
+    // Without the lakehouse extension activated, iceberg sources must be rejected cleanly.
+    assert!(
+        build_connector(&src, EngineConfig::default())
+            .await
+            .is_err()
+    );
+
+    let mut exts = ExtensionRegistry::new();
+    exts.enable_by_name("lakehouse").expect("enable lakehouse");
+    let conn = build_connector_with_extensions(&src, EngineConfig::default(), &exts)
         .await
         .expect("build")
         .expect("some");

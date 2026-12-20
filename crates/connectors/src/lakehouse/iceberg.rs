@@ -5,8 +5,8 @@
 //! (with role-gated `snapshot_id` / `as_of_timestamp_ms` time travel), and enforces current
 //! RBAC, RLS, and column masking inside [`hyperd_engine::GovernedEngine`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::lakehouse::{
     OpenTableCatalog, SnapshotInfo, TimeTravelSpec, check_time_travel_authorized,
-    execute_governed_lakehouse_sql, load_parquet_paths_from_store,
+    execute_governed_lakehouse_sql, load_parquet_paths_from_store, select_referenced_tables,
 };
 use crate::{ConnectorError, ProbeResult, SourceConnector, ToolDescriptor};
 
@@ -45,12 +45,14 @@ struct IcebergSnapshot {
 }
 
 /// Governed Apache Iceberg connector supporting snapshot listing, role-gated time travel,
-/// snapshot-aware cache keys, and cross-source federation.
+/// immutable metadata caching, snapshot-aware cache keys, and cross-source federation.
 pub struct IcebergConnector {
     source: SourceConfig,
     store: ConfinedObjectStore,
     engine_config: EngineConfig,
     latest_providers: BTreeMap<String, Arc<dyn TableProvider>>,
+    /// Cache of parsed immutable `*.metadata.json` files keyed by relative metadata path.
+    metadata_cache: RwLock<HashMap<String, Arc<IcebergMetadata>>>,
 }
 
 impl IcebergConnector {
@@ -72,6 +74,7 @@ impl IcebergConnector {
             store,
             engine_config,
             latest_providers: BTreeMap::new(),
+            metadata_cache: RwLock::new(HashMap::new()),
         };
 
         let table_names: Vec<String> = connector.source.tables.keys().cloned().collect();
@@ -89,7 +92,7 @@ impl IcebergConnector {
     async fn load_latest_metadata(
         &self,
         table: &str,
-    ) -> Result<(String, IcebergMetadata), ConnectorError> {
+    ) -> Result<(String, Arc<IcebergMetadata>), ConnectorError> {
         let loc = self.source.tables.get(table).ok_or_else(|| {
             ConnectorError::Other(format!(
                 "Unknown Iceberg table '{table}' on source '{}'",
@@ -122,15 +125,79 @@ impl IcebergConnector {
             ))
         })?;
 
+        if let Some(cached) = self
+            .metadata_cache
+            .read()
+            .ok()
+            .and_then(|map| map.get(&latest_path).cloned())
+        {
+            return Ok((base.to_owned(), cached));
+        }
+
         let bytes = self
             .store
             .read_bytes(&latest_path, None)
             .await
             .map_err(|e| ConnectorError::Other(e.to_string()))?;
-        let meta: IcebergMetadata = serde_json::from_slice(&bytes).map_err(|e| {
-            ConnectorError::Other(format!("Invalid Iceberg metadata '{latest_path}': {e}"))
-        })?;
+        let meta = Arc::new(
+            serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(|e| {
+                ConnectorError::Other(format!("Invalid Iceberg metadata '{latest_path}': {e}"))
+            })?,
+        );
+        if let Ok(mut map) = self.metadata_cache.write() {
+            map.insert(latest_path, Arc::clone(&meta));
+        }
         Ok((base.to_owned(), meta))
+    }
+
+    async fn resolve_files_for_snapshot(
+        &self,
+        table: &str,
+        base: &str,
+        snap: &IcebergSnapshot,
+    ) -> Result<(SnapshotInfo, Vec<String>), ConnectorError> {
+        let files: Vec<String> = if let Some(ml) = snap
+            .manifest_list
+            .as_deref()
+            .filter(|p| p.ends_with(".json"))
+        {
+            let ml_path = join_rel(base, ml);
+            let raw = self
+                .store
+                .read_bytes(&ml_path, None)
+                .await
+                .map_err(|e| ConnectorError::Other(e.to_string()))?;
+            let parsed: Vec<String> = serde_json::from_slice(&raw).map_err(|e| {
+                ConnectorError::Other(format!("Invalid JSON manifest '{ml_path}': {e}"))
+            })?;
+            parsed.into_iter().map(|p| join_rel(base, &p)).collect()
+        } else if let Some(csv) = snap.summary.get("data-files") {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| join_rel(base, p))
+                .collect()
+        } else {
+            let data_prefix = join_rel(base, "data");
+            self.store
+                .list_files(Some(&data_prefix))
+                .await
+                .map_err(|e| ConnectorError::Other(e.to_string()))?
+                .into_iter()
+                .filter(|e| e.path.ends_with(".parquet") || e.path.ends_with(".pq"))
+                .map(|e| e.path)
+                .collect()
+        };
+
+        let info = SnapshotInfo {
+            table: table.to_owned(),
+            format: "iceberg".to_owned(),
+            snapshot_id: snap.snapshot_id,
+            timestamp_ms: snap.timestamp_ms,
+            operation: snap.summary.get("operation").cloned(),
+            active_files: files.len(),
+        };
+        Ok((info, files))
     }
 
     async fn resolve_snapshot_files(
@@ -172,52 +239,7 @@ impl IcebergConnector {
             })?
         };
 
-        // Resolve data files for this snapshot:
-        // 1. If `manifest-list` points to a JSON manifest file listing Parquet paths, read it.
-        // 2. Otherwise check `summary["data-files"]` (comma-separated relative paths).
-        // 3. Fallback: list Parquet files under `<base>/data/`.
-        let files: Vec<String> = if let Some(ml) = snap
-            .manifest_list
-            .as_deref()
-            .filter(|p| p.ends_with(".json"))
-        {
-            let ml_path = join_rel(&base, ml);
-            let raw = self
-                .store
-                .read_bytes(&ml_path, None)
-                .await
-                .map_err(|e| ConnectorError::Other(e.to_string()))?;
-            let parsed: Vec<String> = serde_json::from_slice(&raw).map_err(|e| {
-                ConnectorError::Other(format!("Invalid JSON manifest '{ml_path}': {e}"))
-            })?;
-            parsed.into_iter().map(|p| join_rel(&base, &p)).collect()
-        } else if let Some(csv) = snap.summary.get("data-files") {
-            csv.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|p| join_rel(&base, p))
-                .collect()
-        } else {
-            let data_prefix = join_rel(&base, "data");
-            self.store
-                .list_files(Some(&data_prefix))
-                .await
-                .map_err(|e| ConnectorError::Other(e.to_string()))?
-                .into_iter()
-                .filter(|e| e.path.ends_with(".parquet") || e.path.ends_with(".pq"))
-                .map(|e| e.path)
-                .collect()
-        };
-
-        let info = SnapshotInfo {
-            table: table.to_owned(),
-            format: "iceberg".to_owned(),
-            snapshot_id: snap.snapshot_id,
-            timestamp_ms: snap.timestamp_ms,
-            operation: snap.summary.get("operation").cloned(),
-            active_files: files.len(),
-        };
-        Ok((info, files))
+        self.resolve_files_for_snapshot(table, &base, snap).await
     }
 }
 
@@ -237,14 +259,10 @@ impl OpenTableCatalog for IcebergConnector {
     }
 
     async fn list_snapshots(&self, table: &str) -> Result<Vec<SnapshotInfo>, ConnectorError> {
-        let (_, meta) = self.load_latest_metadata(table).await?;
+        let (base, meta) = self.load_latest_metadata(table).await?;
         let mut out = Vec::with_capacity(meta.snapshots.len());
         for snap in &meta.snapshots {
-            let tt = TimeTravelSpec {
-                snapshot_id: Some(snap.snapshot_id),
-                ..TimeTravelSpec::default()
-            };
-            let (info, _) = self.resolve_snapshot_files(table, &tt).await?;
+            let (info, _) = self.resolve_files_for_snapshot(table, &base, snap).await?;
             out.push(info);
         }
         Ok(out)
@@ -368,11 +386,12 @@ impl SourceConnector for IcebergConnector {
                     check_time_travel_authorized(&self.source, user)?;
                 }
 
-                let mut providers = Vec::new();
-                for table in self.source.tables.keys() {
-                    let (_, files) = self.resolve_snapshot_files(table, &tt).await?;
+                let target_tables = select_referenced_tables(sql, &self.source);
+                let mut providers = Vec::with_capacity(target_tables.len());
+                for table in target_tables {
+                    let (_, files) = self.resolve_snapshot_files(&table, &tt).await?;
                     let provider = load_parquet_paths_from_store(&self.store, &files).await?;
-                    providers.push((table.clone(), provider));
+                    providers.push((table, provider));
                 }
 
                 execute_governed_lakehouse_sql(

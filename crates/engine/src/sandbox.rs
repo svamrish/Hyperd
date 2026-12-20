@@ -8,7 +8,9 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -18,6 +20,7 @@ use hyperd_core::config::{SqlDialect, TablePolicy};
 use hyperd_core::policy::{
     PolicyError, extract_referenced_objects, normalize_object_name, validate_read_only,
 };
+use object_store::ObjectStore;
 use serde_json::Value;
 use thiserror::Error;
 use tracing::debug;
@@ -83,6 +86,14 @@ impl GovernedEngine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Register a confined [`ObjectStore`] for a trusted [`ObjectStoreUrl`] so lazy DataFusion
+    /// `ListingTable` providers can read Parquet/files without exposing external scan functions.
+    pub fn register_object_store(&self, url: &ObjectStoreUrl, store: Arc<dyn ObjectStore>) {
+        self.ctx
+            .runtime_env()
+            .register_object_store(url.as_ref(), store);
     }
 
     /// Register any DataFusion [`TableProvider`] wrapped in [`GovernedTableProvider`].
@@ -189,6 +200,29 @@ impl GovernedEngine {
             }
         }
         Ok(())
+    }
+
+    /// Execute validated SQL and return a zero-copy Arrow [`SendableRecordBatchStream`].
+    ///
+    /// This is the streaming execution boundary for high-throughput transports (such as an
+    /// optional Apache Arrow Flight gRPC endpoint) without JSON serialization overhead.
+    pub async fn execute_stream(
+        &self,
+        sql: &str,
+    ) -> Result<SendableRecordBatchStream, EngineError> {
+        self.validate_sql(sql)?;
+        debug!(user = %self.user.user_id(), sql = %sql, "streaming governed DataFusion query");
+
+        let timeout = Duration::from_secs_f64(self.config.query_timeout_sec.max(0.001));
+        let fut = async {
+            let df = self.ctx.sql(sql).await?;
+            let stream = df.execute_stream().await?;
+            Ok::<_, EngineError>(stream)
+        };
+
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| EngineError::Timeout(self.config.query_timeout_sec))?
     }
 
     /// Execute validated SQL with a hard timeout and return Arrow [`RecordBatch`]es.

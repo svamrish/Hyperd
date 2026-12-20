@@ -82,6 +82,7 @@ fn build_demo_registry() -> Arc<UnifiedRegistry> {
     degraded_src.allowed_roles = vec!["admin".to_owned()];
 
     let cfg = ConnectionsFile {
+        extensions: Vec::new(),
         sources: vec![sales_src.clone(), catalog_src.clone(), degraded_src],
     };
     let registry = Arc::new(UnifiedRegistry::new(cfg));
@@ -225,10 +226,7 @@ async fn http_router_health_and_jwt_auth_middleware() {
     let auth = Arc::new(JwtAuthenticator::hs256(TEST_SECRET).expect("jwt"));
     let cancel = CancellationToken::new();
     let app = build_router(
-        HttpServerState {
-            registry: Arc::clone(&registry),
-            authenticator: auth,
-        },
+        HttpServerState::new(Arc::clone(&registry), auth),
         cancel.clone(),
     );
 
@@ -346,4 +344,147 @@ fn extract_text(res: CallToolResult) -> String {
         .filter_map(|c| c.as_text().map(|t| t.text.clone()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+async fn admin_http_endpoints_enforce_rbac_and_live_reload_config_store() {
+    let registry = Arc::new(UnifiedRegistry::empty());
+    registry.startup().await;
+
+    let auth = Arc::new(JwtAuthenticator::hs256(TEST_SECRET).expect("jwt"));
+    let cancel = CancellationToken::new();
+    let app = build_router(
+        HttpServerState::new(Arc::clone(&registry), auth),
+        cancel.clone(),
+    );
+
+    let sign_token = |sub: &str, tenant_id: &str, roles: &[&str]| -> String {
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "sub": sub,
+                "tenant_id": tenant_id,
+                "roles": roles,
+                "exp": exp,
+            }),
+            &EncodingKey::from_secret(TEST_SECRET),
+        )
+        .expect("encode jwt")
+    };
+
+    let viewer_token = sign_token("v1", "t1", &["viewer"]);
+    let admin_token = sign_token("a1", "t1", &["admin"]);
+
+    // 1. Unauthenticated -> 401
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/sources")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Non-admin JWT -> 403 Forbidden
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/sources")
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin PUT /admin/sources/live_mem -> 200 and increments config_version
+    let initial_version = registry.config_version();
+    let upsert_body = serde_json::to_string(&json!({
+        "id": "live_mem",
+        "type": "memory",
+        "allowed_roles": ["admin", "viewer"]
+    }))
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/admin/sources/live_mem")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(upsert_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(registry.config_version(), initial_version + 1);
+
+    // 4. Admin GET /admin/sources lists live_mem
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/sources")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(listed["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sources"][0]["id"], "live_mem");
+
+    // 5. Admin POST /admin/reload with inline YAML replaces in-memory store atomically
+    let reload_yaml =
+        "sources:\n  - id: reloaded_src\n    type: memory\n    allowed_roles: [admin]\n";
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/reload")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::from(reload_yaml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(registry.config_store().get("live_mem").is_none());
+    assert!(registry.config_store().get("reloaded_src").is_some());
+
+    // 6. Admin DELETE /admin/sources/reloaded_src -> 200
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/admin/sources/reloaded_src")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(registry.config_store().get("reloaded_src").is_none());
+
+    cancel.cancel();
 }

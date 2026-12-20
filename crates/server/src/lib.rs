@@ -8,4 +8,6 @@ pub mod registry;
 
 pub use http::{HttpServerState, build_router};
 pub use mcp::HyperdMcpServer;
-pub use registry::{RegistryError, SourceStatus, SourceSummary, UnifiedRegistry};
+pub use registry::{
+    AdminSourceSummary, RegistryError, SourceStatus, SourceSummary, UnifiedRegistry,
+};

@@ -61,8 +61,46 @@ impl HyperdMcpServer {
         ))
     }
 
-    fn builtin_tools() -> Vec<Tool> {
-        vec![
+    fn builtin_tools(&self) -> Vec<Tool> {
+        let mut execute_sql_props = json!({
+            "sql": { "type": "string", "description": "Read-only SQL SELECT query" },
+            "source_id": {
+                "type": "string",
+                "description": "Optional target source ID; omit for cross-source federated query"
+            },
+            "format": {
+                "type": "string",
+                "enum": ["json", "columnar"],
+                "description": "Optional response layout: 'json' (row objects, default) or 'columnar' ({columns, rows})"
+            }
+        });
+        if self.registry.extensions().is_enabled("lakehouse")
+            && let Value::Object(ref mut props) = execute_sql_props
+        {
+            props.insert(
+                "version".to_owned(),
+                json!({
+                    "type": "integer",
+                    "description": "Optional Delta Lake version for role-gated time travel"
+                }),
+            );
+            props.insert(
+                "snapshot_id".to_owned(),
+                json!({
+                    "type": "integer",
+                    "description": "Optional Apache Iceberg snapshot ID for role-gated time travel"
+                }),
+            );
+            props.insert(
+                "as_of_timestamp_ms".to_owned(),
+                json!({
+                    "type": "integer",
+                    "description": "Optional epoch-ms timestamp for role-gated time travel"
+                }),
+            );
+        }
+
+        let mut tools = vec![
             make_tool(
                 "list_sources",
                 "List data sources authorized for the current caller along with live readiness status.",
@@ -86,38 +124,8 @@ impl HyperdMcpServer {
                 "Execute a governed, read-only SQL SELECT query against a single source (when source_id is given) or federated across authorized sources.",
                 json!({
                     "type": "object",
-                    "properties": {
-                        "sql": { "type": "string", "description": "Read-only SQL SELECT query" },
-                        "source_id": {
-                            "type": "string",
-                            "description": "Optional target source ID; omit for cross-source federated query"
-                        },
-                        "version": {
-                            "type": "integer",
-                            "description": "Optional Delta Lake version for role-gated time travel"
-                        },
-                        "snapshot_id": {
-                            "type": "integer",
-                            "description": "Optional Apache Iceberg snapshot ID for role-gated time travel"
-                        },
-                        "as_of_timestamp_ms": {
-                            "type": "integer",
-                            "description": "Optional epoch-ms timestamp for role-gated time travel"
-                        }
-                    },
+                    "properties": execute_sql_props,
                     "required": ["sql"]
-                }),
-            ),
-            make_tool(
-                "list_snapshots",
-                "List historical snapshots or commit versions for a lakehouse source (Iceberg / Delta Lake), gated by allow_time_travel_roles.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "source_id": { "type": "string", "description": "Target lakehouse source ID" },
-                        "table": { "type": "string", "description": "Optional table name" }
-                    },
-                    "required": ["source_id"]
                 }),
             ),
             make_tool(
@@ -145,7 +153,17 @@ impl HyperdMcpServer {
                     "required": ["source_id", "path"]
                 }),
             ),
-        ]
+        ];
+
+        for ext_tool in self.registry.extensions().extra_mcp_tools() {
+            tools.push(make_tool(
+                ext_tool.name,
+                ext_tool.description,
+                ext_tool.input_schema,
+            ));
+        }
+
+        tools
     }
 }
 
@@ -158,7 +176,7 @@ fn make_tool(name: &'static str, description: &'static str, schema: Value) -> To
 }
 
 fn json_tool_result(val: &impl serde::Serialize) -> Result<CallToolResponse, McpError> {
-    let text = serde_json::to_string_pretty(val)
+    let text = serde_json::to_string(val)
         .map_err(|err| McpError::internal_error(err.to_string(), None))?;
     Ok(CallToolResponse::Complete(CallToolResult::success(vec![
         ContentBlock::text(text),
@@ -194,7 +212,7 @@ impl ServerHandler for HyperdMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let user = self.resolve_user(&context)?;
-        let mut tools = Self::builtin_tools();
+        let mut tools = self.builtin_tools();
 
         for desc in self.registry.get_tools_for_user(&user, None) {
             let schema_map = match desc.input_schema {
@@ -284,6 +302,11 @@ impl ServerHandler for HyperdMcpServer {
                     self.registry.execute_federated_sql(sql, &user).await
                 };
 
+                let use_columnar = args
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f.eq_ignore_ascii_case("columnar"));
+
                 let elapsed = started.elapsed().as_millis() as u64;
                 match result {
                     Ok(res) => {
@@ -297,7 +320,11 @@ impl ServerHandler for HyperdMcpServer {
                             "ok",
                             None,
                         );
-                        json_tool_result(&res)
+                        if use_columnar {
+                            json_tool_result(&res.to_columnar())
+                        } else {
+                            json_tool_result(&res)
+                        }
                     }
                     Err(err) => {
                         let outcome = match err {
@@ -318,7 +345,55 @@ impl ServerHandler for HyperdMcpServer {
                     }
                 }
             }
-            "list_snapshots" | "list_files" | "read_file" => {
+            "list_snapshots" => {
+                if !self.registry.extensions().is_enabled("lakehouse") {
+                    return Err(McpError::invalid_params(
+                        "Tool 'list_snapshots' requires the 'lakehouse' extension (`--enable lakehouse`).",
+                        None,
+                    ));
+                }
+                let source_id = args
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpError::invalid_params("Missing required 'source_id' string.", None)
+                    })?;
+                let qualified = format!("{source_id}__list_snapshots");
+                let elapsed = started.elapsed().as_millis() as u64;
+                match self.registry.call_tool(&qualified, &args, &user).await {
+                    Ok(res) => {
+                        record_audit(
+                            &user,
+                            tool_name,
+                            Some(source_id),
+                            Some(res.rows.len()),
+                            Some(res.truncated),
+                            elapsed,
+                            "ok",
+                            None,
+                        );
+                        json_tool_result(&res)
+                    }
+                    Err(err) => {
+                        let outcome = match err {
+                            RegistryError::AccessDenied(_) | RegistryError::Policy(_) => "denied",
+                            _ => "error",
+                        };
+                        record_audit(
+                            &user,
+                            tool_name,
+                            Some(source_id),
+                            None,
+                            None,
+                            elapsed,
+                            outcome,
+                            Some(&err.to_string()),
+                        );
+                        Err(registry_err_to_mcp(err))
+                    }
+                }
+            }
+            "list_files" | "read_file" => {
                 let source_id = args
                     .get("source_id")
                     .and_then(Value::as_str)

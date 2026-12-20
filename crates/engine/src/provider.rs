@@ -18,7 +18,8 @@ use hyperd_core::config::TablePolicy;
 use hyperd_core::policy::{RowFilter, resolve_masked_columns, resolve_row_filter};
 
 /// DataFusion [`TableProvider`] wrapper enforcing column projection, fail-closed row-level
-/// security (pushdown + defense-in-depth `FilterExec`), and role-based column redaction.
+/// security (native-type pushdown + defense-in-depth `FilterExec`), and role-based column
+/// redaction (skipping inner I/O for masked columns).
 pub struct GovernedTableProvider {
     inner: Arc<dyn TableProvider>,
     exposed_schema: SchemaRef,
@@ -114,6 +115,8 @@ impl GovernedTableProvider {
         }
     }
 
+    /// Build the RLS logical expression using native column types whenever possible so Parquet
+    /// row-group statistics and SQL indexes can prune data without a `CAST(col AS Utf8)` wrapper.
     fn build_rls_logical_expr(&self) -> Option<Expr> {
         let RowFilter::Equals { value, .. } = &self.row_filter else {
             return None;
@@ -122,11 +125,62 @@ impl GovernedTableProvider {
         let inner_schema = self.inner.schema();
         let field = inner_schema.field(inner_idx);
         let col_expr = col(datafusion::common::Column::new_unqualified(field.name()));
+
+        if let Some(native_scalar) = parse_native_scalar(field.data_type(), value) {
+            return Some(col_expr.eq(lit(native_scalar)));
+        }
+
         let lhs = match field.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => col_expr,
             _ => cast(col_expr, DataType::Utf8),
         };
         Some(lhs.eq(lit(value.clone())))
+    }
+}
+
+fn parse_native_scalar(dt: &DataType, raw: &str) -> Option<ScalarValue> {
+    let trimmed = raw.trim();
+    match dt {
+        DataType::Int8 => trimmed
+            .parse::<i8>()
+            .ok()
+            .map(|v| ScalarValue::Int8(Some(v))),
+        DataType::Int16 => trimmed
+            .parse::<i16>()
+            .ok()
+            .map(|v| ScalarValue::Int16(Some(v))),
+        DataType::Int32 => trimmed
+            .parse::<i32>()
+            .ok()
+            .map(|v| ScalarValue::Int32(Some(v))),
+        DataType::Int64 => trimmed
+            .parse::<i64>()
+            .ok()
+            .map(|v| ScalarValue::Int64(Some(v))),
+        DataType::UInt8 => trimmed
+            .parse::<u8>()
+            .ok()
+            .map(|v| ScalarValue::UInt8(Some(v))),
+        DataType::UInt16 => trimmed
+            .parse::<u16>()
+            .ok()
+            .map(|v| ScalarValue::UInt16(Some(v))),
+        DataType::UInt32 => trimmed
+            .parse::<u32>()
+            .ok()
+            .map(|v| ScalarValue::UInt32(Some(v))),
+        DataType::UInt64 => trimmed
+            .parse::<u64>()
+            .ok()
+            .map(|v| ScalarValue::UInt64(Some(v))),
+        DataType::Boolean => trimmed
+            .parse::<bool>()
+            .ok()
+            .map(|v| ScalarValue::Boolean(Some(v))),
+        DataType::Utf8 => Some(ScalarValue::Utf8(Some(raw.to_owned()))),
+        DataType::LargeUtf8 => Some(ScalarValue::LargeUtf8(Some(raw.to_owned()))),
+        DataType::Utf8View => Some(ScalarValue::Utf8View(Some(raw.to_owned()))),
+        _ => None,
     }
 }
 
@@ -168,9 +222,13 @@ impl TableProvider for GovernedTableProvider {
             return Ok(Arc::new(EmptyExec::new(projected_exposed_schema)));
         }
 
-        // Determine which inner columns are required: requested non-masked columns + RLS column.
+        // Determine which inner columns are actually required:
+        // skip masked columns (they are emitted as constant PhysLiterals) + include RLS column.
         let mut inner_needed: Vec<usize> = Vec::new();
         for &exp_idx in &requested_exposed {
+            if self.masked_exposed_indices.contains(&exp_idx) {
+                continue;
+            }
             let inner_idx = self.exposed_to_inner[exp_idx];
             if !inner_needed.contains(&inner_idx) {
                 inner_needed.push(inner_idx);
@@ -181,13 +239,22 @@ impl TableProvider for GovernedTableProvider {
         {
             inner_needed.push(rls_idx);
         }
-        // DataFusion providers may require at least 1 column when projection is empty (e.g. COUNT(*)).
+        // DataFusion providers may require at least 1 column when projection is empty
+        // (e.g. COUNT(*) or queries selecting only masked columns).
         if inner_needed.is_empty() && !self.inner.schema().fields().is_empty() {
             inner_needed.push(0);
         }
 
-        // Build pushdown filter list containing RLS predicate if applicable.
+        // Build pushdown filter list containing native-typed RLS predicate if applicable.
         let rls_expr = self.build_rls_logical_expr();
+        let rls_is_exact = match rls_expr.as_ref() {
+            Some(rls) => matches!(
+                self.inner.supports_filters_pushdown(&[rls])?.first(),
+                Some(TableProviderFilterPushDown::Exact)
+            ),
+            None => true,
+        };
+
         let mut inner_filters = Vec::new();
         if let Some(ref rls) = rls_expr {
             inner_filters.push(rls.clone());
@@ -208,8 +275,8 @@ impl TableProvider for GovernedTableProvider {
             }
         }
 
-        // Do not push limit past RLS when RLS is applied in-process.
-        let inner_limit = if rls_expr.is_some() { None } else { limit };
+        // Push limit down when no in-process RLS FilterExec is required.
+        let inner_limit = if rls_is_exact { limit } else { None };
         let mut plan = self
             .inner
             .scan(
@@ -222,17 +289,12 @@ impl TableProvider for GovernedTableProvider {
 
         // Defense-in-depth: if RLS predicate is active and inner provider doesn't guarantee Exact
         // pushdown, enforce it via FilterExec before projection/masking.
-        if let Some(ref rls) = rls_expr {
-            let pushdown_status = self.inner.supports_filters_pushdown(&[rls])?;
-            let is_exact = matches!(
-                pushdown_status.first(),
-                Some(TableProviderFilterPushDown::Exact)
-            );
-            if !is_exact {
-                let df_schema = DFSchema::try_from(plan.schema())?;
-                let phys_pred = state.create_physical_expr(rls.clone(), &df_schema)?;
-                plan = Arc::new(FilterExec::try_new(phys_pred, plan)?);
-            }
+        if let Some(ref rls) = rls_expr
+            && !rls_is_exact
+        {
+            let df_schema = DFSchema::try_from(plan.schema())?;
+            let phys_pred = state.create_physical_expr(rls.clone(), &df_schema)?;
+            plan = Arc::new(FilterExec::try_new(phys_pred, plan)?);
         }
 
         // Final projection + role-based column masking.

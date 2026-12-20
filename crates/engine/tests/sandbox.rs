@@ -367,3 +367,128 @@ async fn supports_concurrent_timed_queries_and_column_projection_and_truncation(
     assert_eq!(r3[0].schema().fields().len(), 2); // secret_cost projected out!
     assert!(r3[0].schema().field_with_name("secret_cost").is_err());
 }
+
+#[tokio::test]
+async fn governed_provider_skips_masked_columns_and_pushes_native_rls_and_limit() {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use datafusion::catalog::Session;
+    use datafusion::common::Result as DfResult;
+    use datafusion::datasource::{MemTable, TableProvider, TableType};
+    use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+    use datafusion::physical_plan::ExecutionPlan;
+    use futures::TryStreamExt;
+
+    #[derive(Debug)]
+    struct SpyProvider {
+        inner: MemTable,
+        last_projection: Arc<Mutex<Option<Vec<usize>>>>,
+        last_filters: Arc<Mutex<Vec<String>>>,
+        last_limit: Arc<Mutex<Option<usize>>>,
+    }
+
+    #[async_trait]
+    impl TableProvider for SpyProvider {
+        fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+            self.inner.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> DfResult<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DfResult<Arc<dyn ExecutionPlan>> {
+            *self.last_projection.lock().unwrap() = projection.map(|p| p.to_vec());
+            *self.last_filters.lock().unwrap() = filters.iter().map(ToString::to_string).collect();
+            *self.last_limit.lock().unwrap() = limit;
+            self.inner.scan(state, projection, filters, limit).await
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tenant_num", DataType::Int64, false),
+        Field::new("secret_note", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![42, 42])),
+            Arc::new(StringArray::from(vec!["top-secret-a", "top-secret-b"])),
+        ],
+    )
+    .expect("batch");
+    let mem = MemTable::try_new(schema, vec![vec![batch]]).expect("mem");
+
+    let last_projection = Arc::new(Mutex::new(None));
+    let last_filters = Arc::new(Mutex::new(Vec::new()));
+    let last_limit = Arc::new(Mutex::new(None));
+    let spy = Arc::new(SpyProvider {
+        inner: mem,
+        last_projection: Arc::clone(&last_projection),
+        last_filters: Arc::clone(&last_filters),
+        last_limit: Arc::clone(&last_limit),
+    });
+
+    let policy = TablePolicy {
+        row_filter_column: Some("tenant_num".to_owned()),
+        row_filter_claim: Some("tenant_num".to_owned()),
+        masked_columns: BTreeMap::from([("viewer".to_owned(), vec!["secret_note".to_owned()])]),
+    };
+    let viewer = user(&["viewer"], "u1", "t1", &[("tenant_num", "42")]);
+    let mut eng = GovernedEngine::new(viewer, EngineConfig::default()).expect("engine");
+    eng.register_provider("docs", spy, Some(&policy), None)
+        .expect("register");
+
+    let res = eng
+        .execute_json("SELECT id, secret_note FROM docs LIMIT 1")
+        .await
+        .expect("query");
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0]["secret_note"], json!("***REDACTED***"));
+
+    // Column index 2 (`secret_note`) must NOT be requested from the inner provider!
+    let proj = last_projection.lock().unwrap().clone().expect("projection");
+    assert!(
+        !proj.contains(&2),
+        "masked column index 2 should be skipped, got {proj:?}"
+    );
+    // Native Int64 RLS predicate must NOT wrap column in CAST(... AS Utf8).
+    let filters = last_filters.lock().unwrap().clone();
+    assert!(
+        filters
+            .iter()
+            .any(|f| f.contains("tenant_num = Int64(42)") && !f.contains("CAST")),
+        "expected native Int64 RLS pushdown, got {filters:?}"
+    );
+    // Limit must be pushed down because inner reported Exact pushdown.
+    assert_eq!(*last_limit.lock().unwrap(), Some(1));
+
+    // Verify columnar conversion & zero-copy execute_stream()
+    let col = res.to_columnar();
+    assert_eq!(col.columns.len(), 2);
+    assert_eq!(col.rows.len(), 1);
+
+    let stream = eng
+        .execute_stream("SELECT id FROM docs")
+        .await
+        .expect("stream");
+    let streamed_batches: Vec<RecordBatch> = stream.try_collect().await.expect("collect stream");
+    let streamed_rows: usize = streamed_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(streamed_rows, 2);
+}

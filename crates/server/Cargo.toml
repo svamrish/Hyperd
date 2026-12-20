@@ -11,6 +11,12 @@ repository.workspace = true
 name = "hyperd"
 path = "src/main.rs"
 
+[features]
+default = []
+lakehouse = ["hyperd-connectors/lakehouse"]
+cloud = ["hyperd-connectors/cloud"]
+full = ["lakehouse", "cloud"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

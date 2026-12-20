@@ -1,18 +1,26 @@
-//! Unified source registry coordinating probing, authorization, schema projection,
-//! cross-source federated queries, and `moka` TTL caching.
+//! Unified source registry coordinating in-memory [`ConfigStore`], runtime extensions,
+//! concurrent probing, authorization, schema projection, cross-source federated queries,
+//! live `upsert`/`remove`/`reload`, and `moka` TTL + snapshot-aware caching.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures::future::join_all;
-use hyperd_connectors::{ConnectorError, SourceConnector, ToolDescriptor};
+use hyperd_connectors::{
+    ConnectorError, ExtensionRegistry, SourceConnector, ToolDescriptor,
+    build_connector_with_extensions,
+};
 use hyperd_core::auth::UserContext;
-use hyperd_core::config::{ConnectionsFile, SourceConfig, scrub_secrets};
+use hyperd_core::config::{
+    ConfigError, ConfigLoader, ConfigStore, ConnectionsFile, SourceConfig, scrub_secrets,
+};
 use hyperd_core::policy::{
     PolicyError, build_user_schema, can_access_column, can_access_source, can_call_tool,
-    disallowed_columns_for_query, filter_schema_objects, has_object_restrictions, is_tool_exposed,
-    match_db_object, user_allowed_object_names, validate_sql_for_user,
+    disallowed_columns_for_query, extract_referenced_objects, filter_schema_objects,
+    has_object_restrictions, is_tool_exposed, match_db_object, user_allowed_object_names,
+    validate_sql_for_user,
 };
 use hyperd_engine::{EngineConfig, EngineError, GovernedEngine, QueryResult};
 use moka::future::Cache;
@@ -46,6 +54,17 @@ pub struct SourceSummary {
     pub status: String,
 }
 
+/// Sanitized admin-facing summary of an in-memory source (never exposes raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSourceSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub source_type: String,
+    pub allowed_roles: Vec<String>,
+    pub status: SourceStatus,
+}
+
 /// Errors produced by [`UnifiedRegistry`].
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -57,6 +76,8 @@ pub enum RegistryError {
     ConnectorNotRegistered(String),
     #[error("Access denied: {0}")]
     AccessDenied(String),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
     #[error(transparent)]
@@ -80,17 +101,20 @@ struct RegistryState {
     degraded_sources: HashMap<String, String>,
 }
 
-/// Coordinates source lifecycle, RBAC authorization, discovery, federation, and TTL caching.
+/// Coordinates in-memory configuration, extensions, source lifecycle, RBAC authorization,
+/// discovery, federation, and TTL caching.
 pub struct UnifiedRegistry {
-    sources: BTreeMap<String, SourceConfig>,
+    config_store: ConfigStore,
+    extensions: ExtensionRegistry,
     connectors: RwLock<HashMap<String, Arc<dyn SourceConnector>>>,
     state: RwLock<RegistryState>,
     cache: Option<Cache<CacheKey, QueryResult>>,
+    snapshot_cache: Option<Cache<String, Option<String>>>,
     engine_config: EngineConfig,
 }
 
 impl UnifiedRegistry {
-    /// Create a registry from a validated [`ConnectionsFile`].
+    /// Create a registry seeded from a validated [`ConnectionsFile`] (stored in memory).
     pub fn new(config: ConnectionsFile) -> Self {
         Self::with_options(
             config,
@@ -100,6 +124,12 @@ impl UnifiedRegistry {
         )
     }
 
+    /// Create an empty registry with no initial sources (sources can be added live via
+    /// [`UnifiedRegistry::upsert_source`] or [`UnifiedRegistry::reload_config`]).
+    pub fn empty() -> Self {
+        Self::new(ConnectionsFile::default())
+    }
+
     /// Create a registry with explicit cache TTL, max entries, and engine config.
     pub fn with_options(
         config: ConnectionsFile,
@@ -107,11 +137,6 @@ impl UnifiedRegistry {
         cache_max_entries: u64,
         engine_config: EngineConfig,
     ) -> Self {
-        let sources = config
-            .sources
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
         let cache = if cache_ttl.is_zero() || cache_max_entries == 0 {
             None
         } else {
@@ -123,7 +148,8 @@ impl UnifiedRegistry {
             )
         };
         Self {
-            sources,
+            config_store: ConfigStore::new(config),
+            extensions: ExtensionRegistry::new(),
             connectors: RwLock::new(HashMap::new()),
             state: RwLock::new(RegistryState {
                 discovered_tools: HashMap::new(),
@@ -131,8 +157,42 @@ impl UnifiedRegistry {
                 degraded_sources: HashMap::new(),
             }),
             cache,
+            snapshot_cache: None,
             engine_config,
         }
+    }
+
+    /// Attach an [`ExtensionRegistry`] of activated opt-in extensions (e.g. `LakehouseExtension`).
+    pub fn with_extensions(mut self, extensions: ExtensionRegistry) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    /// Enable an optional short TTL cache for `Connector::snapshot_key()` lookups.
+    /// Defaults to disabled (`Duration::ZERO`, strict freshness on every call).
+    pub fn with_metadata_ttl(mut self, ttl: Duration) -> Self {
+        if ttl.is_zero() {
+            self.snapshot_cache = None;
+        } else {
+            self.snapshot_cache =
+                Some(Cache::builder().max_capacity(256).time_to_live(ttl).build());
+        }
+        self
+    }
+
+    /// Access the activated [`ExtensionRegistry`].
+    pub fn extensions(&self) -> &ExtensionRegistry {
+        &self.extensions
+    }
+
+    /// Access the in-memory [`ConfigStore`].
+    pub fn config_store(&self) -> &ConfigStore {
+        &self.config_store
+    }
+
+    /// Current monotonically increasing version of the in-memory configuration snapshot.
+    pub fn config_version(&self) -> u64 {
+        self.config_store.version()
     }
 
     /// Register a concrete [`SourceConnector`] implementation for `source_id`.
@@ -146,14 +206,11 @@ impl UnifiedRegistry {
         }
     }
 
-    pub fn sources(&self) -> &BTreeMap<String, SourceConfig> {
-        &self.sources
-    }
-
-    /// Concurrently probe all configured sources. Failures mark a source as `Degraded`
-    /// without aborting startup of healthy sources.
+    /// Concurrently probe all configured sources in the current in-memory snapshot.
+    /// Failures mark a source as `Degraded` without aborting startup of healthy sources.
     pub async fn startup(&self) {
-        let futures: Vec<_> = self
+        let snap = self.config_store.snapshot();
+        let futures: Vec<_> = snap
             .sources
             .values()
             .map(|src| self.probe_source(src))
@@ -176,6 +233,111 @@ impl UnifiedRegistry {
         .await;
     }
 
+    /// Insert or replace a single [`SourceConfig`] in memory at runtime, close any replaced
+    /// connector, probe the new connector, and invalidate cached results.
+    pub async fn upsert_source(&self, source: SourceConfig) -> Result<SourceStatus, RegistryError> {
+        let source_id = source.id.clone();
+        self.config_store.upsert(source)?;
+
+        let old_conn = self
+            .connectors
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(&source_id));
+        if let Some(old) = old_conn {
+            let _ = old.close().await;
+        }
+        if let Ok(mut st) = self.state.write() {
+            st.discovered_tools.remove(&source_id);
+            st.cached_schemas.remove(&source_id);
+            st.degraded_sources.remove(&source_id);
+        }
+        self.invalidate_caches();
+
+        if let Some(src) = self.config_store.get(&source_id) {
+            self.probe_source(&src).await;
+        }
+
+        Ok(self
+            .get_sources_status()
+            .remove(&source_id)
+            .unwrap_or(SourceStatus::Probing))
+    }
+
+    /// Remove a source from memory at runtime, close its connector, clear its state, and
+    /// invalidate cached results. Returns `true` if the source existed.
+    pub async fn remove_source(&self, source_id: &str) -> Result<bool, RegistryError> {
+        let removed = self.config_store.remove(source_id);
+        if removed.is_none() {
+            return Ok(false);
+        }
+
+        let old_conn = self
+            .connectors
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(source_id));
+        if let Some(old) = old_conn {
+            let _ = old.close().await;
+        }
+        if let Ok(mut st) = self.state.write() {
+            st.discovered_tools.remove(source_id);
+            st.cached_schemas.remove(source_id);
+            st.degraded_sources.remove(source_id);
+        }
+        self.invalidate_caches();
+        Ok(true)
+    }
+
+    /// Atomically replace all in-memory source configurations, close old connectors, re-probe
+    /// all sources in the new snapshot, and invalidate cached results.
+    pub async fn reload_config(
+        &self,
+        new_config: ConnectionsFile,
+    ) -> Result<BTreeMap<String, SourceStatus>, RegistryError> {
+        self.config_store.replace_all(new_config)?;
+
+        let old_conns: Vec<Arc<dyn SourceConnector>> = self
+            .connectors
+            .write()
+            .map(|mut map| map.drain().map(|(_, c)| c).collect())
+            .unwrap_or_default();
+        let _ = join_all(
+            old_conns
+                .into_iter()
+                .map(|c| async move { c.close().await }),
+        )
+        .await;
+
+        if let Ok(mut st) = self.state.write() {
+            st.discovered_tools.clear();
+            st.cached_schemas.clear();
+            st.degraded_sources.clear();
+        }
+        self.invalidate_caches();
+
+        self.startup().await;
+        Ok(self.get_sources_status())
+    }
+
+    /// Load a YAML input file from `path` and atomically reload the in-memory registry.
+    pub async fn reload_from_path(
+        &self,
+        path: &Path,
+    ) -> Result<BTreeMap<String, SourceStatus>, RegistryError> {
+        let loaded = ConfigLoader::new(path).load()?;
+        self.reload_config(loaded).await
+    }
+
+    fn invalidate_caches(&self) {
+        if let Some(cache) = &self.cache {
+            cache.invalidate_all();
+        }
+        if let Some(sc) = &self.snapshot_cache {
+            sc.invalidate_all();
+        }
+    }
+
     async fn probe_source(&self, src: &SourceConfig) {
         let existing = self
             .connectors
@@ -185,35 +347,42 @@ impl UnifiedRegistry {
 
         let connector = match existing {
             Some(c) => c,
-            None => match hyperd_connectors::build_connector(src, self.engine_config.clone()).await
-            {
-                Ok(Some(built)) => {
-                    self.register_connector(src.id.clone(), Arc::clone(&built));
-                    built
-                }
-                Ok(None) => {
-                    if let Ok(mut st) = self.state.write() {
-                        st.degraded_sources.insert(
-                            src.id.clone(),
-                            format!(
-                                "No connector registered for source type '{}'",
-                                src.source_type
-                            ),
-                        );
-                        st.discovered_tools.insert(src.id.clone(), Vec::new());
+            None => {
+                match build_connector_with_extensions(
+                    src,
+                    self.engine_config.clone(),
+                    &self.extensions,
+                )
+                .await
+                {
+                    Ok(Some(built)) => {
+                        self.register_connector(src.id.clone(), Arc::clone(&built));
+                        built
                     }
-                    return;
-                }
-                Err(err) => {
-                    let msg = scrub_secrets(&err.to_string());
-                    warn!(source_id = %src.id, error = %msg, "connector initialization failed");
-                    if let Ok(mut st) = self.state.write() {
-                        st.degraded_sources.insert(src.id.clone(), msg);
-                        st.discovered_tools.insert(src.id.clone(), Vec::new());
+                    Ok(None) => {
+                        if let Ok(mut st) = self.state.write() {
+                            st.degraded_sources.insert(
+                                src.id.clone(),
+                                format!(
+                                    "No connector registered for source type '{}'",
+                                    src.source_type
+                                ),
+                            );
+                            st.discovered_tools.insert(src.id.clone(), Vec::new());
+                        }
+                        return;
                     }
-                    return;
+                    Err(err) => {
+                        let msg = scrub_secrets(&err.to_string());
+                        warn!(source_id = %src.id, error = %msg, "connector initialization failed");
+                        if let Ok(mut st) = self.state.write() {
+                            st.degraded_sources.insert(src.id.clone(), msg);
+                            st.discovered_tools.insert(src.id.clone(), Vec::new());
+                        }
+                        return;
+                    }
                 }
-            },
+            }
         };
 
         match connector.probe().await {
@@ -251,15 +420,16 @@ impl UnifiedRegistry {
         }
     }
 
-    /// Return current status for every configured source.
+    /// Return current status for every configured source in the in-memory snapshot.
     pub fn get_sources_status(&self) -> BTreeMap<String, SourceStatus> {
+        let snap = self.config_store.snapshot();
         let st = match self.state.read() {
             Ok(g) => g,
             Err(_) => return BTreeMap::new(),
         };
         let conns = self.connectors.read().ok();
         let mut out = BTreeMap::new();
-        for (id, src) in &self.sources {
+        for (id, src) in &snap.sources {
             let status = if let Some(err) = st.degraded_sources.get(id) {
                 SourceStatus::Degraded { error: err.clone() }
             } else if let Some(tools) = st.discovered_tools.get(id) {
@@ -284,10 +454,30 @@ impl UnifiedRegistry {
         out
     }
 
+    /// Return sanitized admin summaries for all in-memory sources (no secrets).
+    pub fn get_admin_sources(&self) -> Vec<AdminSourceSummary> {
+        let snap = self.config_store.snapshot();
+        let statuses = self.get_sources_status();
+        snap.sources
+            .values()
+            .map(|src| AdminSourceSummary {
+                id: src.id.clone(),
+                name: src.name.clone().unwrap_or_else(|| src.id.clone()),
+                source_type: src.source_type.clone(),
+                allowed_roles: src.allowed_roles.clone(),
+                status: statuses
+                    .get(&src.id)
+                    .cloned()
+                    .unwrap_or(SourceStatus::Probing),
+            })
+            .collect()
+    }
+
     /// Return sources authorized for `user`.
     pub fn get_sources_for_user(&self, user: &UserContext) -> Vec<SourceSummary> {
+        let snap = self.config_store.snapshot();
         let statuses = self.get_sources_status();
-        self.sources
+        snap.sources
             .values()
             .filter(|src| can_access_source(src, user))
             .map(|src| {
@@ -312,13 +502,14 @@ impl UnifiedRegistry {
         user: &UserContext,
         source_ids: Option<&[String]>,
     ) -> Vec<ToolDescriptor> {
+        let snap = self.config_store.snapshot();
         let filter_set: Option<BTreeSet<&str>> =
             source_ids.map(|ids| ids.iter().map(String::as_str).collect());
         let Ok(st) = self.state.read() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (src_id, src) in &self.sources {
+        for (src_id, src) in &snap.sources {
             if let Some(allowed) = &filter_set
                 && !allowed.contains(src_id.as_str())
             {
@@ -349,13 +540,14 @@ impl UnifiedRegistry {
         user: &UserContext,
         source_ids: Option<&[String]>,
     ) -> BTreeMap<String, Vec<Value>> {
+        let snap = self.config_store.snapshot();
         let filter_set: Option<BTreeSet<&str>> =
             source_ids.map(|ids| ids.iter().map(String::as_str).collect());
         let Ok(st) = self.state.read() else {
             return BTreeMap::new();
         };
         let mut out = BTreeMap::new();
-        for (src_id, src) in &self.sources {
+        for (src_id, src) in &snap.sources {
             if let Some(allowed) = &filter_set
                 && !allowed.contains(src_id.as_str())
             {
@@ -390,6 +582,22 @@ impl UnifiedRegistry {
         out
     }
 
+    async fn resolve_snapshot_key(
+        &self,
+        source_id: &str,
+        connector: &Arc<dyn SourceConnector>,
+    ) -> Option<String> {
+        if let Some(sc) = &self.snapshot_cache {
+            if let Some(hit) = sc.get(source_id).await {
+                return hit;
+            }
+            let key = connector.snapshot_key().await;
+            sc.insert(source_id.to_owned(), key.clone()).await;
+            return key;
+        }
+        connector.snapshot_key().await
+    }
+
     /// Invoke a qualified `<source_id>__<raw_name>` tool with RBAC, SQL validation,
     /// defense-in-depth column stripping, and `moka` TTL caching.
     pub async fn call_tool(
@@ -402,11 +610,11 @@ impl UnifiedRegistry {
             return Err(RegistryError::InvalidToolName(qualified_name.to_owned()));
         };
         let src = self
-            .sources
+            .config_store
             .get(source_id)
             .ok_or_else(|| RegistryError::UnknownSource(source_id.to_owned()))?;
 
-        if !can_call_tool(src, raw_name, user) {
+        if !can_call_tool(&src, raw_name, user) {
             return Err(RegistryError::AccessDenied(format!(
                 "User '{}' is not authorized for '{}'",
                 user.user_id(),
@@ -422,7 +630,7 @@ impl UnifiedRegistry {
             .filter(|s| !s.is_empty());
 
         if let Some(sql) = sql_text {
-            validate_sql_for_user(sql, src, user)?;
+            validate_sql_for_user(sql, &src, user)?;
         }
 
         let connector = self
@@ -432,7 +640,7 @@ impl UnifiedRegistry {
             .and_then(|map| map.get(source_id).cloned())
             .ok_or_else(|| RegistryError::ConnectorNotRegistered(source_id.to_owned()))?;
 
-        let snapshot_key = connector.snapshot_key().await;
+        let snapshot_key = self.resolve_snapshot_key(source_id, &connector).await;
         let cache_key = build_cache_key(user, qualified_name, snapshot_key, arguments);
         if let Some(cache) = &self.cache
             && let Some(hit) = cache.get(&cache_key).await
@@ -443,12 +651,12 @@ impl UnifiedRegistry {
         let mut result = connector.call_tool(raw_name, arguments, user).await?;
 
         // Defense-in-depth filtering on discovery / SQL rows
-        if has_object_restrictions(src) && matches!(raw_name, "search_objects" | "list_tables") {
-            let allowed = user_allowed_object_names(src, user);
+        if has_object_restrictions(&src) && matches!(raw_name, "search_objects" | "list_tables") {
+            let allowed = user_allowed_object_names(&src, user);
             result.rows = filter_schema_objects(result.rows, &allowed, true);
             result.total_rows = result.rows.len();
         } else if let Some(sql) = sql_text {
-            let disallowed = disallowed_columns_for_query(sql, src, user)?;
+            let disallowed = disallowed_columns_for_query(sql, &src, user)?;
             if !disallowed.is_empty() {
                 for row in &mut result.rows {
                     if let Value::Object(map) = row {
@@ -465,8 +673,9 @@ impl UnifiedRegistry {
         Ok(result)
     }
 
-    /// Execute a governed federated SQL query across all authorized DataFusion-backed sources
-    /// inside a single per-request [`GovernedEngine`].
+    /// Execute a governed federated SQL query across authorized DataFusion-backed sources
+    /// inside a single per-request [`GovernedEngine`], pruning registration to referenced
+    /// tables and zero-cloning `Arc<SourceConfig>` from the in-memory [`ConfigStore`].
     ///
     /// Tables are registered as `<source_id>_<table_name>` (and `<table_name>` when unique).
     pub async fn execute_federated_sql(
@@ -475,17 +684,22 @@ impl UnifiedRegistry {
         user: &UserContext,
     ) -> Result<QueryResult, RegistryError> {
         let mut engine = GovernedEngine::new(user.clone(), self.engine_config.clone())?;
+        let snap = self.config_store.snapshot();
+        let referenced: BTreeSet<String> = extract_referenced_objects(sql, None)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
-        let conns: Vec<(SourceConfig, Arc<dyn SourceConnector>)> = {
+        let conns: Vec<(Arc<SourceConfig>, Arc<dyn SourceConnector>)> = {
             let guard = self.connectors.read().ok();
-            self.sources
+            snap.sources
                 .values()
                 .filter(|src| can_access_source(src, user))
                 .filter_map(|src| {
                     guard
                         .as_ref()
                         .and_then(|m| m.get(&src.id).cloned())
-                        .map(|c| (src.clone(), c))
+                        .map(|c| (Arc::clone(src), c))
                 })
                 .collect()
         };
@@ -498,7 +712,29 @@ impl UnifiedRegistry {
         }
 
         for (src, conn) in conns {
+            let mut registered_any = false;
             for (table_name, provider) in conn.table_providers() {
+                let qualified = format!("{}_{}", src.id, table_name);
+                let is_unique = short_name_counts.get(&table_name).copied() == Some(1);
+
+                // Referenced-table pruning: skip tables not mentioned in `sql`.
+                if !referenced.is_empty() {
+                    let q_lower = qualified.to_lowercase();
+                    let t_lower = table_name.to_lowercase();
+                    let matched = referenced.contains(&q_lower)
+                        || (is_unique && referenced.contains(&t_lower));
+                    if !matched {
+                        continue;
+                    }
+                }
+
+                if !registered_any {
+                    if let Some((url, store)) = conn.object_store_registration() {
+                        engine.register_object_store(&url, store);
+                    }
+                    registered_any = true;
+                }
+
                 let policy = src.policies.get(&table_name);
                 let allowed_cols: Option<BTreeSet<String>> = match_db_object(&src, &table_name)
                     .filter(|obj| !obj.columns.is_empty())
@@ -510,14 +746,13 @@ impl UnifiedRegistry {
                             .collect()
                     });
 
-                let qualified = format!("{}_{}", src.id, table_name);
                 engine.register_provider(
                     &qualified,
                     Arc::clone(&provider),
                     policy,
                     allowed_cols.as_ref(),
                 )?;
-                if short_name_counts.get(&table_name).copied() == Some(1) {
+                if is_unique {
                     engine.register_provider(
                         &table_name,
                         provider,

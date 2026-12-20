@@ -248,12 +248,38 @@ impl SourceConfig {
             allow_time_travel_roles: Vec::new(),
         }
     }
+
+    /// Validate a single source identifier and basic invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.id.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "Source id must not be empty.".to_owned(),
+            ));
+        }
+        if self.id.contains("__") {
+            return Err(ConfigError::Invalid(format!(
+                "Source id '{}' must not contain '__' (reserved tool name separator).",
+                self.id
+            )));
+        }
+        if self.source_type.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "Source '{}' must have a non-empty type.",
+                self.id
+            )));
+        }
+        Ok(())
+    }
 }
 
-/// Top-level `connections.yaml` document.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Top-level `connections.yaml` document (input format for [`crate::config::ConfigStore`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionsFile {
+    /// Optional runtime extensions to activate (e.g. `["lakehouse"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
     pub sources: Vec<SourceConfig>,
 }
 
@@ -262,17 +288,7 @@ impl ConnectionsFile {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut seen = BTreeSet::new();
         for src in &self.sources {
-            if src.id.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "Source id must not be empty.".to_owned(),
-                ));
-            }
-            if src.id.contains("__") {
-                return Err(ConfigError::Invalid(format!(
-                    "Source id '{}' must not contain '__' (reserved tool name separator).",
-                    src.id
-                )));
-            }
+            src.validate()?;
             if !seen.insert(src.id.as_str()) {
                 return Err(ConfigError::Invalid(format!(
                     "Duplicate source id '{}'.",

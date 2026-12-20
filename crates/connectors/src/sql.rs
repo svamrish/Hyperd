@@ -3,7 +3,10 @@
 //! Executes read-only SQL against relational databases, converts rows to JSON, and enforces
 //! configured `TablePolicy` (RLS & column masking) via [`GovernedEngine`].
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use hyperd_core::auth::UserContext;
 use hyperd_core::config::SourceConfig;
 use hyperd_engine::{EngineConfig, GovernedEngine, QueryResult};
@@ -42,23 +45,30 @@ impl SqlConnector {
         let backend = match source.source_type.as_str() {
             #[cfg(feature = "db-sqlite")]
             "sqlite" => {
-                let pool = sqlx::SqlitePool::connect(dsn).await.map_err(|e| {
-                    ConnectorError::ProbeFailed {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(16)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .idle_timeout(Duration::from_secs(300))
+                    .connect(dsn)
+                    .await
+                    .map_err(|e| ConnectorError::ProbeFailed {
                         source_id: source.id.clone(),
                         message: e.to_string(),
-                    }
-                })?;
+                    })?;
                 SqlBackend::Sqlite(pool)
             }
             #[cfg(feature = "db-postgres")]
             "postgres" | "postgresql" => {
-                let pool =
-                    sqlx::PgPool::connect(dsn)
-                        .await
-                        .map_err(|e| ConnectorError::ProbeFailed {
-                            source_id: source.id.clone(),
-                            message: e.to_string(),
-                        })?;
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(16)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .idle_timeout(Duration::from_secs(300))
+                    .connect(dsn)
+                    .await
+                    .map_err(|e| ConnectorError::ProbeFailed {
+                        source_id: source.id.clone(),
+                        message: e.to_string(),
+                    })?;
                 SqlBackend::Postgres(pool)
             }
             other => {
@@ -159,23 +169,50 @@ impl SqlConnector {
         }
     }
 
-    async fn query_rows(&self, sql: &str) -> Result<Vec<Value>, ConnectorError> {
+    /// Stream rows from the underlying database up to an optional row limit (`Some(n)` stops
+    /// pulling after `n + 1` rows so callers can detect truncation without unbounded memory).
+    async fn query_rows_bounded(
+        &self,
+        sql: &str,
+        max_rows: Option<usize>,
+    ) -> Result<(Vec<Value>, bool), ConnectorError> {
+        let cap = max_rows.unwrap_or(usize::MAX);
         match &self.backend {
             #[cfg(feature = "db-sqlite")]
             SqlBackend::Sqlite(pool) => {
-                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
-                    .fetch_all(pool)
+                let mut stream = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).fetch(pool);
+                let mut rows = Vec::new();
+                let mut truncated = false;
+                while let Some(row) = stream
+                    .try_next()
                     .await
-                    .map_err(|e| ConnectorError::Other(format!("SQLite query failed: {e}")))?;
-                Ok(rows.iter().map(sqlite_row_to_json).collect())
+                    .map_err(|e| ConnectorError::Other(format!("SQLite query failed: {e}")))?
+                {
+                    if rows.len() >= cap {
+                        truncated = true;
+                        break;
+                    }
+                    rows.push(sqlite_row_to_json(&row));
+                }
+                Ok((rows, truncated))
             }
             #[cfg(feature = "db-postgres")]
             SqlBackend::Postgres(pool) => {
-                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
-                    .fetch_all(pool)
+                let mut stream = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).fetch(pool);
+                let mut rows = Vec::new();
+                let mut truncated = false;
+                while let Some(row) = stream
+                    .try_next()
                     .await
-                    .map_err(|e| ConnectorError::Other(format!("PostgreSQL query failed: {e}")))?;
-                Ok(rows.iter().map(pg_row_to_json).collect())
+                    .map_err(|e| ConnectorError::Other(format!("PostgreSQL query failed: {e}")))?
+                {
+                    if rows.len() >= cap {
+                        truncated = true;
+                        break;
+                    }
+                    rows.push(pg_row_to_json(&row));
+                }
+                Ok((rows, truncated))
             }
         }
     }
@@ -323,38 +360,61 @@ impl SourceConnector for SqlConnector {
                         ConnectorError::InvalidArguments("Missing 'sql' string argument".to_owned())
                     })?;
 
-                let rows = self.query_rows(sql).await?;
-                if rows.is_empty() {
-                    return Ok(QueryResult {
-                        rows: Vec::new(),
-                        total_rows: 0,
-                        truncated: false,
-                    });
-                }
-
-                // Apply any TablePolicy matching a referenced table via GovernedEngine.
-                if !self.source.policies.is_empty()
+                // Check if any TablePolicy matches a referenced table before streaming.
+                let matched_policy = if !self.source.policies.is_empty()
                     && let Ok(refs) = hyperd_core::policy::extract_referenced_objects(
                         sql,
                         self.source.sql_dialect,
-                    )
-                    && let Some(policy) = refs.iter().find_map(|r| {
+                    ) {
+                    refs.iter().find_map(|r| {
                         self.source.policies.get(r).or_else(|| {
                             r.rsplit_once('.')
                                 .and_then(|(_, short)| self.source.policies.get(short))
                         })
                     })
-                {
+                } else {
+                    None
+                };
+
+                if let Some(policy) = matched_policy {
+                    let (rows, _) = self.query_rows_bounded(sql, None).await?;
+                    if rows.is_empty() {
+                        return Ok(QueryResult {
+                            rows: Vec::new(),
+                            total_rows: 0,
+                            truncated: false,
+                        });
+                    }
                     let mut engine = GovernedEngine::new(user.clone(), self.engine_config.clone())?;
                     engine.register_json_rows("sql_result", &rows, Some(policy), None)?;
                     return Ok(engine.execute_json("SELECT * FROM sql_result").await?);
                 }
 
+                // No post-filter RLS needed: stream with hard max_result_rows & max_response_bytes caps.
+                let max_rows = self.engine_config.max_result_rows;
+                let max_bytes = self.engine_config.max_response_bytes;
+                let (raw_rows, mut truncated) =
+                    self.query_rows_bounded(sql, Some(max_rows)).await?;
+
+                let mut rows = Vec::with_capacity(raw_rows.len());
+                let mut byte_count = 2usize;
+                for val in raw_rows {
+                    let approx = serde_json::to_string(&val)
+                        .map_err(|e| ConnectorError::Other(e.to_string()))?
+                        .len()
+                        + 1;
+                    if byte_count + approx > max_bytes && !rows.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    byte_count += approx;
+                    rows.push(val);
+                }
                 let total_rows = rows.len();
                 Ok(QueryResult {
                     rows,
                     total_rows,
-                    truncated: false,
+                    truncated,
                 })
             }
             other => Err(ConnectorError::UnsupportedTool {

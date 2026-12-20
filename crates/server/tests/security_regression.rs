@@ -45,6 +45,7 @@ async fn degraded_source_status_scrubs_credentials_from_errors() {
     bad_pg.allowed_roles = vec!["admin".to_owned()];
 
     let registry = UnifiedRegistry::new(ConnectionsFile {
+        extensions: Vec::new(),
         sources: vec![bad_pg],
     });
     registry.startup().await;
@@ -126,6 +127,7 @@ async fn security_regression_end_to_end_mcp_guardrails() {
     });
 
     let registry = Arc::new(UnifiedRegistry::new(ConnectionsFile {
+        extensions: Vec::new(),
         sources: vec![db_src.clone(), fs_src],
     }));
     let mem = MemoryConnector::new(db_src)

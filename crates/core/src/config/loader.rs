@@ -102,13 +102,50 @@ impl ConfigLoader {
     }
 
     pub fn load(&self) -> Result<ConnectionsFile, ConfigError> {
-        let mut raw = self.read_yaml(&self.path)?;
+        let raw = self.read_yaml(&self.path)?;
         let base_dir = self
             .path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        self.finalize_value(raw, &base_dir, &self.path)
+    }
 
+    /// Parse and validate a [`ConnectionsFile`] from a YAML string (treating YAML as an input
+    /// rather than requiring a file on disk). Also accepts valid JSON since JSON is a YAML subset.
+    pub fn from_yaml_str(
+        yaml: &str,
+        base_dir: Option<&Path>,
+        env: Option<HashMap<String, String>>,
+    ) -> Result<ConnectionsFile, ConfigError> {
+        let label = PathBuf::from("<inline-yaml>");
+        let mut loader = Self::new(&label);
+        if let Some(e) = env {
+            loader = loader.with_env(e);
+        }
+        let raw: Value = serde_yaml_ng::from_str(yaml).map_err(|source| ConfigError::Yaml {
+            path: label.clone(),
+            source,
+        })?;
+        let expanded = expand_env_vars(raw, &|name| loader.lookup(name))?;
+        loader.finalize_value(expanded, base_dir.unwrap_or_else(|| Path::new(".")), &label)
+    }
+
+    /// Parse and validate a [`ConnectionsFile`] from a JSON string.
+    pub fn from_json_str(
+        json_str: &str,
+        base_dir: Option<&Path>,
+        env: Option<HashMap<String, String>>,
+    ) -> Result<ConnectionsFile, ConfigError> {
+        Self::from_yaml_str(json_str, base_dir, env)
+    }
+
+    fn finalize_value(
+        &self,
+        mut raw: Value,
+        base_dir: &Path,
+        label_path: &Path,
+    ) -> Result<ConnectionsFile, ConfigError> {
         if let Value::Mapping(root) = &mut raw
             && let Some(Value::Sequence(sources)) = root.get_mut("sources")
         {
@@ -119,7 +156,7 @@ impl ConfigLoader {
                         _ => None,
                     };
                     if let Some(db_ref) = db_config {
-                        self.merge_db_config(map, &db_ref, &base_dir)?;
+                        self.merge_db_config(map, &db_ref, base_dir)?;
                     }
                 }
             }
@@ -127,7 +164,7 @@ impl ConfigLoader {
 
         let file: ConnectionsFile =
             serde_yaml_ng::from_value(raw).map_err(|source| ConfigError::Yaml {
-                path: self.path.clone(),
+                path: label_path.to_path_buf(),
                 source,
             })?;
         file.validate()?;

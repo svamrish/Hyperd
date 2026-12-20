@@ -4,6 +4,7 @@
 //! [`SqlConnector`] (`db-sqlite` / `db-postgres`), [`McpUpstreamConnector`] (`mcp-upstream`),
 //! and [`MemoryConnector`] for in-memory/test datasets.
 
+pub mod extension;
 #[cfg(feature = "files")]
 pub mod files;
 #[cfg(feature = "lakehouse")]
@@ -21,14 +22,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use hyperd_core::auth::UserContext;
 use hyperd_core::config::SourceConfig;
 use hyperd_core::policy::{can_access_column, match_db_object};
 use hyperd_engine::coercion::coerce_batches;
 use hyperd_engine::{EngineConfig, EngineError, GovernedEngine, QueryResult};
+use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+
+#[cfg(feature = "lakehouse")]
+pub use extension::LakehouseExtension;
+pub use extension::{ConnectorExtension, ExtensionRegistry, ExtensionToolDef};
 
 /// Crate identifier for workspace diagnostics.
 pub const CRATE_NAME: &str = "hyperd-connectors";
@@ -84,6 +91,12 @@ pub trait SourceConnector: Send + Sync {
         BTreeMap::new()
     }
 
+    /// Optional confined `(ObjectStoreUrl, Arc<dyn ObjectStore>)` pair to register on a
+    /// per-request [`GovernedEngine`] when scanning lazy `ListingTable` providers.
+    fn object_store_registration(&self) -> Option<(ObjectStoreUrl, Arc<dyn ObjectStore>)> {
+        None
+    }
+
     /// Whether this connector maintains a persistent upstream session.
     fn is_persistent(&self) -> bool {
         false
@@ -102,10 +115,22 @@ pub trait SourceConnector: Send + Sync {
     }
 }
 
-/// Instantiate the built-in connector matching `source.source_type`, if supported and enabled.
+/// Instantiate the core built-in connector matching `source.source_type`, if supported.
+/// Optional extension connectors (such as `delta` / `iceberg`) are resolved via
+/// [`build_connector_with_extensions`].
 pub async fn build_connector(
     source: &SourceConfig,
     engine_config: EngineConfig,
+) -> Result<Option<Arc<dyn SourceConnector>>, ConnectorError> {
+    build_connector_with_extensions(source, engine_config, &ExtensionRegistry::new()).await
+}
+
+/// Instantiate a connector matching `source.source_type` using core connectors first,
+/// then any activated [`ConnectorExtension`]s in `extensions`.
+pub async fn build_connector_with_extensions(
+    source: &SourceConfig,
+    engine_config: EngineConfig,
+    extensions: &ExtensionRegistry,
 ) -> Result<Option<Arc<dyn SourceConnector>>, ConnectorError> {
     match source.source_type.as_str() {
         #[cfg(feature = "files")]
@@ -128,24 +153,23 @@ pub async fn build_connector(
             let conn = sql::SqlConnector::connect(source.clone(), engine_config).await?;
             Ok(Some(Arc::new(conn)))
         }
-        #[cfg(feature = "lakehouse")]
-        "delta" => {
-            let conn =
-                lakehouse::delta::DeltaLakeConnector::new(source.clone(), engine_config).await?;
-            Ok(Some(Arc::new(conn)))
-        }
-        #[cfg(feature = "lakehouse")]
-        "iceberg" => {
-            let conn =
-                lakehouse::iceberg::IcebergConnector::new(source.clone(), engine_config).await?;
-            Ok(Some(Arc::new(conn)))
-        }
         #[cfg(feature = "mcp-upstream")]
         "mcp_stdio" | "mcp_http" | "dbhub" => {
             let conn = mcp_upstream::McpUpstreamConnector::new(source.clone())?;
             Ok(Some(Arc::new(conn)))
         }
-        _ => Ok(None),
+        other => {
+            if let Some(ext_conn) = extensions.build_connector(source, engine_config).await? {
+                return Ok(Some(ext_conn));
+            }
+            if matches!(other, "delta" | "iceberg") {
+                return Err(ConnectorError::Other(format!(
+                    "Source '{}' uses type '{other}', which requires activating the 'lakehouse' extension (`--enable lakehouse` or `extensions: [lakehouse]`)",
+                    source.id
+                )));
+            }
+            Ok(None)
+        }
     }
 }
 

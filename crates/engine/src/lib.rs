@@ -14,7 +14,7 @@ pub mod storage;
 pub use config::EngineConfig;
 pub use provider::GovernedTableProvider;
 pub use sandbox::{EngineError, GovernedEngine};
-pub use serialize::{QueryResult, batches_to_json_result};
+pub use serialize::{ColumnarQueryResult, QueryResult, batches_to_json_result};
 
 /// Crate identifier for workspace diagnostics.
 pub const CRATE_NAME: &str = "hyperd-engine";

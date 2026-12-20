@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::io::Cursor;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -57,25 +57,60 @@ fn is_strict_float(s: &str) -> bool {
     true
 }
 
-fn try_coerce_str_iter<'a>(
+/// Single-pass numeric coercion over an iterator of `Option<&str>`.
+/// Parses each string at most once: starts in `Int64` mode and promotes once to `Float64`
+/// if a strict floating-point literal is encountered; aborts immediately on non-numeric strings.
+fn try_coerce_strings<'a>(
     len: usize,
-    iter_factory: impl Fn() -> Box<dyn Iterator<Item = Option<&'a str>> + 'a>,
+    iter: impl Iterator<Item = Option<&'a str>>,
 ) -> Option<(DataType, ArrayRef)> {
     let mut non_null = 0usize;
-    let mut all_int = true;
-    let mut all_float = true;
+    let mut ints: Option<Vec<Option<i64>>> = Some(Vec::with_capacity(len));
+    let mut floats: Option<Vec<Option<f64>>> = None;
 
-    for raw in iter_factory().flatten() {
-        non_null += 1;
-        let trimmed = raw.trim();
-        if all_int && (!is_strict_int(trimmed) || trimmed.parse::<i64>().is_err()) {
-            all_int = false;
-        }
-        if all_float && (!is_strict_float(trimmed) || trimmed.parse::<f64>().is_err()) {
-            all_float = false;
-        }
-        if !all_int && !all_float {
-            return None;
+    for opt in iter {
+        match opt {
+            None => {
+                if let Some(v) = ints.as_mut() {
+                    v.push(None);
+                } else if let Some(v) = floats.as_mut() {
+                    v.push(None);
+                }
+            }
+            Some(raw) => {
+                non_null += 1;
+                let trimmed = raw.trim();
+                if let Some(int_vec) = ints.as_mut() {
+                    if is_strict_int(trimmed)
+                        && let Ok(n) = trimmed.parse::<i64>()
+                    {
+                        int_vec.push(Some(n));
+                        continue;
+                    }
+                    // Promote buffered ints to floats once if this value is a strict float.
+                    if is_strict_float(trimmed)
+                        && let Ok(f) = trimmed.parse::<f64>()
+                    {
+                        let mut fvec: Vec<Option<f64>> = Vec::with_capacity(len);
+                        for prev in int_vec.iter() {
+                            fvec.push(prev.map(|i| i as f64));
+                        }
+                        fvec.push(Some(f));
+                        ints = None;
+                        floats = Some(fvec);
+                        continue;
+                    }
+                    return None;
+                } else if let Some(fvec) = floats.as_mut() {
+                    if is_strict_float(trimmed)
+                        && let Ok(f) = trimmed.parse::<f64>()
+                    {
+                        fvec.push(Some(f));
+                    } else {
+                        return None;
+                    }
+                }
+            }
         }
     }
 
@@ -83,22 +118,22 @@ fn try_coerce_str_iter<'a>(
         return None;
     }
 
-    if all_int {
+    if let Some(int_vec) = ints {
         let mut builder = Int64Builder::with_capacity(len);
-        for opt in iter_factory() {
-            match opt {
-                Some(raw) => builder.append_value(raw.trim().parse::<i64>().ok()?),
+        for v in int_vec {
+            match v {
+                Some(n) => builder.append_value(n),
                 None => builder.append_null(),
             }
         }
         return Some((DataType::Int64, Arc::new(builder.finish())));
     }
 
-    if all_float {
+    if let Some(fvec) = floats {
         let mut builder = Float64Builder::with_capacity(len);
-        for opt in iter_factory() {
-            match opt {
-                Some(raw) => builder.append_value(raw.trim().parse::<f64>().ok()?),
+        for v in fvec {
+            match v {
+                Some(f) => builder.append_value(f),
                 None => builder.append_null(),
             }
         }
@@ -126,11 +161,11 @@ pub fn coerce_numeric_string_columns(batch: RecordBatch) -> Result<RecordBatch, 
             DataType::Utf8 => col
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .and_then(|arr| try_coerce_str_iter(arr.len(), || Box::new(arr.iter()))),
+                .and_then(|arr| try_coerce_strings(arr.len(), arr.iter())),
             DataType::LargeUtf8 => col
                 .as_any()
                 .downcast_ref::<LargeStringArray>()
-                .and_then(|arr| try_coerce_str_iter(arr.len(), || Box::new(arr.iter()))),
+                .and_then(|arr| try_coerce_strings(arr.len(), arr.iter())),
             _ => None,
         };
 
@@ -165,51 +200,44 @@ pub fn coerce_batches(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>, Eng
 
 /// Normalize mixed-type JSON columns (e.g. `"10"` and `10` in the same key) to strings so
 /// Arrow JSON inference succeeds, then let [`coerce_numeric_string_columns`] promote pure numerics.
-fn normalize_mixed_json_rows(rows: &[Value]) -> Vec<Value> {
-    let mut key_order = Vec::new();
-    let mut seen_keys = BTreeSet::new();
+/// Returns `Cow::Borrowed(rows)` with zero cloning when no column has mixed types.
+fn normalize_mixed_json_rows<'a>(rows: &'a [Value]) -> Cow<'a, [Value]> {
+    // Single pass: track `(has_string, has_non_string)` per key.
+    let mut key_flags: HashMap<&'a str, (bool, bool)> = HashMap::new();
     for row in rows {
         if let Value::Object(map) = row {
-            for k in map.keys() {
-                if seen_keys.insert(k.clone()) {
-                    key_order.push(k.clone());
-                }
-            }
-        }
-    }
-
-    let mut string_coerce_keys = BTreeSet::new();
-    for key in &key_order {
-        let mut has_string = false;
-        let mut has_non_string = false;
-        for row in rows {
-            if let Value::Object(map) = row
-                && let Some(val) = map.get(key)
-            {
+            for (k, val) in map {
                 match val {
                     Value::Null => {}
-                    Value::String(_) => has_string = true,
-                    _ => has_non_string = true,
+                    Value::String(_) => {
+                        key_flags.entry(k.as_str()).or_insert((false, false)).0 = true;
+                    }
+                    _ => {
+                        key_flags.entry(k.as_str()).or_insert((false, false)).1 = true;
+                    }
                 }
             }
         }
-        if has_string && has_non_string {
-            string_coerce_keys.insert(key.clone());
-        }
     }
 
-    if string_coerce_keys.is_empty() {
-        return rows.to_vec();
+    let mixed_keys: HashSet<&'a str> = key_flags
+        .into_iter()
+        .filter_map(|(k, (has_s, has_other))| (has_s && has_other).then_some(k))
+        .collect();
+
+    if mixed_keys.is_empty() {
+        return Cow::Borrowed(rows);
     }
 
-    rows.iter()
+    let owned = rows
+        .iter()
         .map(|row| {
             let Value::Object(map) = row else {
                 return row.clone();
             };
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                if string_coerce_keys.contains(k) {
+                if mixed_keys.contains(k.as_str()) {
                     let coerced = match v {
                         Value::Null => Value::Null,
                         Value::String(s) => Value::String(s.clone()),
@@ -222,7 +250,8 @@ fn normalize_mixed_json_rows(rows: &[Value]) -> Vec<Value> {
             }
             Value::Object(out)
         })
-        .collect()
+        .collect();
+    Cow::Owned(owned)
 }
 
 /// Convert JSON object rows into coerced Arrow [`RecordBatch`]es.
@@ -233,7 +262,7 @@ pub fn json_rows_to_batches(rows: &[Value]) -> Result<Vec<RecordBatch>, EngineEr
     let normalized = normalize_mixed_json_rows(rows);
     let schema = Arc::new(infer_json_schema_from_iterator(normalized.iter().map(Ok))?);
     let mut decoder = ReaderBuilder::new(schema).build_decoder()?;
-    decoder.serialize(&normalized)?;
+    decoder.serialize(normalized.as_ref())?;
     let Some(batch) = decoder.flush()? else {
         return Ok(Vec::new());
     };
@@ -260,6 +289,5 @@ pub fn ndjson_bytes_to_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, EngineE
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let _ = Cursor::new(bytes);
     json_rows_to_batches(&rows)
 }

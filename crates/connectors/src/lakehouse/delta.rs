@@ -4,8 +4,8 @@
 //! latest version or a role-gated time-travel version/timestamp, then scans active Parquet
 //! files inside [`hyperd_engine::GovernedEngine`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
@@ -17,18 +17,29 @@ use serde_json::{Map, Value, json};
 
 use crate::lakehouse::{
     OpenTableCatalog, SnapshotInfo, TimeTravelSpec, check_time_travel_authorized,
-    execute_governed_lakehouse_sql, load_parquet_paths_from_store,
+    execute_governed_lakehouse_sql, load_parquet_paths_from_store, select_referenced_tables,
 };
 use crate::{ConnectorError, ProbeResult, SourceConnector, ToolDescriptor};
 
+/// Parsed actions from a single immutable `_delta_log/<version>.json` commit file.
+#[derive(Debug, Clone)]
+struct ParsedCommit {
+    added: Vec<String>,
+    removed: Vec<String>,
+    timestamp_ms: i64,
+    operation: Option<String>,
+}
+
 /// Governed Delta Lake connector supporting snapshot history, role-gated time travel,
-/// snapshot-aware cache keys, and cross-source federation.
+/// immutable commit-log caching, snapshot-aware cache keys, and cross-source federation.
 pub struct DeltaLakeConnector {
     source: SourceConfig,
     store: ConfinedObjectStore,
     engine_config: EngineConfig,
     /// Latest-version providers pre-loaded at construction for federated queries.
     latest_providers: BTreeMap<String, Arc<dyn TableProvider>>,
+    /// Cache of parsed immutable `_delta_log/*.json` files keyed by relative log path.
+    commit_cache: RwLock<HashMap<String, ParsedCommit>>,
 }
 
 impl DeltaLakeConnector {
@@ -50,6 +61,7 @@ impl DeltaLakeConnector {
             store,
             engine_config,
             latest_providers: BTreeMap::new(),
+            commit_cache: RwLock::new(HashMap::new()),
         };
 
         let table_names: Vec<String> = connector.source.tables.keys().cloned().collect();
@@ -118,51 +130,84 @@ impl DeltaLakeConnector {
         let mut history = Vec::with_capacity(versions.len());
 
         for (ver, log_path) in versions {
-            let raw = self
-                .store
-                .read_bytes(&log_path, None)
-                .await
-                .map_err(|e| ConnectorError::Other(e.to_string()))?;
-            let text = String::from_utf8(raw)
-                .map_err(|e| ConnectorError::Other(format!("Invalid UTF-8 in Delta log: {e}")))?;
+            let cached = self
+                .commit_cache
+                .read()
+                .ok()
+                .and_then(|map| map.get(&log_path).cloned());
 
-            let mut timestamp_ms: i64 = 0;
-            let mut operation: Option<String> = None;
+            let commit = match cached {
+                Some(c) => c,
+                None => {
+                    let raw = self
+                        .store
+                        .read_bytes(&log_path, None)
+                        .await
+                        .map_err(|e| ConnectorError::Other(e.to_string()))?;
+                    let text = String::from_utf8(raw).map_err(|e| {
+                        ConnectorError::Other(format!("Invalid UTF-8 in Delta log: {e}"))
+                    })?;
 
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let action: Value = serde_json::from_str(trimmed).map_err(|e| {
-                    ConnectorError::Other(format!("Invalid Delta action JSON in '{log_path}': {e}"))
-                })?;
+                    let mut added = Vec::new();
+                    let mut removed = Vec::new();
+                    let mut timestamp_ms: i64 = 0;
+                    let mut operation: Option<String> = None;
 
-                if let Some(add) = action.get("add")
-                    && let Some(rel) = add.get("path").and_then(Value::as_str)
-                {
-                    let full = join_rel(base, rel);
-                    active.insert(full);
-                    if timestamp_ms == 0
-                        && let Some(ts) = add.get("modificationTime").and_then(Value::as_i64)
-                    {
-                        timestamp_ms = ts;
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let action: Value = serde_json::from_str(trimmed).map_err(|e| {
+                            ConnectorError::Other(format!(
+                                "Invalid Delta action JSON in '{log_path}': {e}"
+                            ))
+                        })?;
+
+                        if let Some(add) = action.get("add")
+                            && let Some(rel) = add.get("path").and_then(Value::as_str)
+                        {
+                            added.push(join_rel(base, rel));
+                            if timestamp_ms == 0
+                                && let Some(ts) =
+                                    add.get("modificationTime").and_then(Value::as_i64)
+                            {
+                                timestamp_ms = ts;
+                            }
+                        }
+                        if let Some(remove) = action.get("remove")
+                            && let Some(rel) = remove.get("path").and_then(Value::as_str)
+                        {
+                            removed.push(join_rel(base, rel));
+                        }
+                        if let Some(ci) = action.get("commitInfo") {
+                            if let Some(ts) = ci.get("timestamp").and_then(Value::as_i64) {
+                                timestamp_ms = ts;
+                            }
+                            if let Some(op) = ci.get("operation").and_then(Value::as_str) {
+                                operation = Some(op.to_owned());
+                            }
+                        }
                     }
-                }
-                if let Some(remove) = action.get("remove")
-                    && let Some(rel) = remove.get("path").and_then(Value::as_str)
-                {
-                    let full = join_rel(base, rel);
-                    active.remove(&full);
-                }
-                if let Some(ci) = action.get("commitInfo") {
-                    if let Some(ts) = ci.get("timestamp").and_then(Value::as_i64) {
-                        timestamp_ms = ts;
+
+                    let parsed = ParsedCommit {
+                        added,
+                        removed,
+                        timestamp_ms,
+                        operation,
+                    };
+                    if let Ok(mut map) = self.commit_cache.write() {
+                        map.insert(log_path.clone(), parsed.clone());
                     }
-                    if let Some(op) = ci.get("operation").and_then(Value::as_str) {
-                        operation = Some(op.to_owned());
-                    }
+                    parsed
                 }
+            };
+
+            for path in &commit.added {
+                active.insert(path.clone());
+            }
+            for path in &commit.removed {
+                active.remove(path);
             }
 
             let files: Vec<String> = active.iter().cloned().collect();
@@ -170,8 +215,8 @@ impl DeltaLakeConnector {
                 table: table.to_owned(),
                 format: "delta".to_owned(),
                 snapshot_id: ver,
-                timestamp_ms,
-                operation,
+                timestamp_ms: commit.timestamp_ms,
+                operation: commit.operation,
                 active_files: files.len(),
             };
             history.push((info, files));
@@ -352,12 +397,13 @@ impl SourceConnector for DeltaLakeConnector {
                     check_time_travel_authorized(&self.source, user)?;
                 }
 
-                // Always resolve fresh from _delta_log so newly committed versions are visible.
-                let mut providers = Vec::new();
-                for table in self.source.tables.keys() {
-                    let (_, files) = self.resolve_table_files(table, &tt).await?;
+                // Resolve only tables referenced by `sql` (leveraging immutable commit cache).
+                let target_tables = select_referenced_tables(sql, &self.source);
+                let mut providers = Vec::with_capacity(target_tables.len());
+                for table in target_tables {
+                    let (_, files) = self.resolve_table_files(&table, &tt).await?;
                     let provider = load_parquet_paths_from_store(&self.store, &files).await?;
-                    providers.push((table.clone(), provider));
+                    providers.push((table, provider));
                 }
 
                 execute_governed_lakehouse_sql(
