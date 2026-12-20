@@ -1,96 +1,92 @@
-# Rust + Apache DataFusion Architecture & Rewrite Plan
+# Rust + Apache DataFusion Architecture
 
-> **Status:** Planned (not yet started)  
-> **Scope:** Full pure-Rust rewrite of Hyper as a single-binary MCP gateway powered by Apache DataFusion and `rmcp`  
-> **Python Archive:** The existing Python library (`hyper`) will be preserved on a `legacy-python` branch before Phase 0 replaces `main` with the Cargo workspace.  
-> **Scope:** Full pure-Rust rewrite of hyperd as a single-binary MCP gateway powered by Apache DataFusion and `rmcp`  
-> **Python Archive:** The existing Python library (`hyperd`) will be preserved on a `legacy-python` branch before Phase 0 replaces `main` with the Cargo workspace.  
-> **Supersedes:** [`parquet-and-opentable.md`](parquet-and-opentable.md) (whose goals and governance requirements are folded into Phases 3–4 below).
+> **Status:** Implemented (Phases 0–5 complete on `main`)  
+> **Scope:** Pure-Rust, single-binary governed MCP gateway powered by Apache DataFusion (`56.0.0`) and `rmcp` (`3.16.0`)
 
 ---
 
-## 1. Goals & Architectural Shift
+## 1. Goals & Architecture
 
-Hyper evolves from a Python data governance library into a **single static binary MCP gateway (`hyperd`)** written in **Rust**, with **Apache DataFusion** as its composable, Arrow-native SQL and federation engine.
-hyperd evolves from a Python data governance library into a **single static binary MCP gateway (`hyperd`)** written in **Rust**, with **Apache DataFusion** as its composable, Arrow-native SQL and federation engine.
+`hyperd` is a **single static binary MCP gateway (`hyperd`)** written in **Rust** (`edition = "2024"`, `rust-version = "1.95"`, `unsafe_code = "forbid"`), with **Apache DataFusion** as its composable, Arrow-native SQL and federation engine.
 
 Key architectural properties:
 
 - **Single governed MCP endpoint** supporting both:
   - **Streamable HTTP** (`axum` + `rmcp`) for multi-tenant network deployments with per-request JWT authentication.
   - **`stdio`** (`rmcp`) for local developer tooling, desktop MCP hosts, and sidecar processes.
-- **Unified data plane over heterogeneous sources:** Relational databases, REST/HTTP APIs, upstream MCP servers, local filesystems, network file shares (mounted SMB/NFS, with optional direct SMB), cloud object storage (`s3://`, `gs://`, `az://`), and open lakehouse table formats (**Apache Parquet**, **Apache Iceberg**, **Delta Lake**).
+- **Unified data plane over heterogeneous sources:** Relational databases (SQLite, PostgreSQL), REST/HTTP APIs, upstream MCP servers, local filesystems, mounted network file shares (SMB/NFS), cloud object storage (`s3://`, `gs://`, `az://`), and open lakehouse table formats (**Apache Parquet**, **Delta Lake**, **Apache Iceberg**).
 - **Pushdown-first governance:** RBAC, column projection, row-level security (RLS), and column redaction are enforced natively inside DataFusion's `TableProvider` and `ObjectStore` boundaries rather than bolted on as post-hoc string checks.
-- **Zero-copy Arrow execution:** All connectors emit Apache Arrow `RecordBatch` streams directly into DataFusion and serialize only the bounded final result to MCP JSON responses.
-- **Cross-source federation:** Because every structured source implements DataFusion's `TableProvider`, a single governed SQL query can join across PostgreSQL, Iceberg, Delta Lake, Parquet, and REST APIs while each table enforces its own `TablePolicy`.
+- **Zero-copy Arrow execution:** All connectors emit Apache Arrow (`60.2.0`) `RecordBatch` streams directly into DataFusion and serialize only the bounded final result to MCP JSON responses.
+- **Cross-source federation:** Because every structured source implements DataFusion's `TableProvider`, a single governed SQL query can join across SQLite/PostgreSQL, Delta Lake, Iceberg, Parquet, and REST APIs while each table enforces its own `TablePolicy`.
 
 ---
 
-## 2. Target Cargo Workspace Layout
+## 2. Cargo Workspace Layout
 
 > **Naming convention:** Workspace crates use the `hyperd-*` prefix and the CLI binary is named `hyperd` to avoid collisions with Rust's standard `hyper` HTTP crate (and `RUST_LOG=hyper=...` tracing noise) as well as the Hyper terminal. Folders use short names (`crates/core`, …) while package names keep the `hyperd-*` prefix.
 >
-> **Crate consolidation:** Originally sketched as 8 crates, the workspace is consolidated into 4 crates to keep early build overhead low: `hyperd-auth` + `hyperd-config` + `hyperd-policy` → `hyperd-core` (`auth`, `config`, `policy` modules), `hyperd-storage` → `hyperd-engine::storage`, and `hyperd-registry` → `hyperd-server::registry`.
+> **Crate consolidation:** Originally sketched as 8 crates, the workspace was consolidated into **4 crates** to keep build overhead low: `hyperd-auth` + `hyperd-config` + `hyperd-policy` → `hyperd-core` (`auth`, `config`, `policy` modules), `hyperd-storage` → `hyperd-engine::storage`, and `hyperd-registry` → `hyperd-server::registry`.
 
 ```text
-hyperd/
-├── Cargo.toml                  # Workspace root & shared dependency versions
+Hyperd/
+├── Cargo.toml                  # Workspace root, shared dependencies & `unsafe_code = "forbid"`
 ├── Cargo.lock
-├── rust-toolchain.toml         # Pinned Rust toolchain (edition 2024)
+├── Dockerfile                  # Multi-stage rust:1.95 -> distroless/cc-debian12:nonroot image
+├── .dockerignore
 ├── examples/
 │   ├── connections.yaml        # Multi-source config (DB, REST, FS, lakehouse)
 │   └── db_configs/
 │       └── example_db.yaml
 └── crates/
-    ├── core/                   # hyperd-core — auth, config, policy (RBAC, SQL guardrails, row/column policy)
-    ├── engine/                 # hyperd-engine — DataFusion SessionContext, GovernedTableProvider, storage
-    ├── connectors/             # hyperd-connectors — Feature-gated SQL, REST, MCP, FS, Parquet, Iceberg, Delta
-    └── server/                 # hyperd-server — registry, `hyperd` CLI binary & rmcp server (HTTP + stdio)
+    ├── core/                   # hyperd-core — auth, config (incl. secret scrubbing), policy
+    ├── engine/                 # hyperd-engine — DataFusion SessionContext, GovernedTableProvider, ConfinedObjectStore
+    ├── connectors/             # hyperd-connectors — Feature-gated SQL, REST, MCP, FS, Parquet, Delta, Iceberg
+    └── server/                 # hyperd-server — UnifiedRegistry, audit logging, `hyperd` CLI & rmcp server (HTTP + stdio)
 ```
 
 ### Crate Responsibilities
 
 | Crate | Core Responsibilities |
 | :--- | :--- |
-| **`hyperd-core`** | `auth` (immutable `UserContext`, fail-closed role/claim helpers, JWT verification for `HS256`/`RS256`/`ES256`, optional JWKS), `config` (`serde` + `serde_yaml_ng` models, `${VAR}` env expansion, `db_config` merging, `Secret` redaction), and `policy` (hierarchical RBAC, static schema projection, `sqlparser-rs` AST read-only SQL validation, row/column policies). |
-| **`hyperd-engine`** | Builds an ephemeral, per-request DataFusion `SessionContext` with isolated memory pool, disabled external table factories, and `tokio::time::timeout` stream cancellation. Provides `GovernedTableProvider` (projection pruning, fail-closed RLS `1=0` / pushdown filter injection with exact fallback `FilterExec`, and role-based column redaction), bounded Arrow `RecordBatch` -> JSON serialization, and `storage` (`ConfinedObjectStore` over `object_store` with root-prefix confinement, symlink-escape rejection, and scan limits). |
-| **`hyperd-connectors`** | Feature-gated `SourceConnector` and DataFusion `TableProvider` implementations: relational DBs (`sqlx` for Postgres/MySQL/SQLite, `tiberius` for MSSQL), REST APIs (`reqwest` -> Arrow `RecordBatch` with numeric-string coercion), upstream MCP federation (`rmcp` client over `stdio` & Streamable HTTP/SSE), file/share datasets (Parquet, CSV, JSON/NDJSON + `list_files`/`read_file`), and lakehouse tables (**Apache Iceberg** via `iceberg-rust`/`iceberg-datafusion` and **Delta Lake** via `deltalake` DataFusion provider). |
-| **`hyperd-server`** | `registry` (`UnifiedRegistry` coordinating concurrent startup probing, health, per-user source/tool/schema authorization, cross-source federated queries, and `moka` TTL + snapshot-aware caching) plus the single `hyperd` CLI binary (`clap`: `serve --transport http\|stdio`, `validate`, `doctor`) hosting the `rmcp` MCP server, Axum JWT middleware, response-size guardrails, and structured `tracing` audit logging. |
+| **`hyperd-core`** | `auth` (immutable `UserContext`, fail-closed role/claim helpers, JWT verification for `HS256`/`RS256`/`ES256` with 32-byte min HS secret and required `exp`), `config` (`serde` + `serde_yaml_ng` with `deny_unknown_fields`, `${VAR}` env expansion, `db_config` merging, `Secret` redaction, `scrub_secrets()`), and `policy` (hierarchical RBAC, static schema projection, `sqlparser 0.64.0` AST-only read-only SQL validation, row/column policies). |
+| **`hyperd-engine`** | Builds an ephemeral, per-request DataFusion `56.0.0` `SessionContext` with isolated `FairSpillPool`, disabled external table factories, and `tokio::time::timeout` cancellation. Provides `GovernedTableProvider` (projection pruning, fail-closed `EmptyExec` RLS + pushdown filter injection with defense-in-depth `FilterExec`, and role-based column redaction), vectorized Arrow numeric-string coercion, bounded `ArrayWriter` JSON serialization, and `storage` (`ConfinedObjectStore` over `object_store 0.14.3` with root-prefix confinement, symlink-escape rejection, cloud backends, and scan limits). |
+| **`hyperd-connectors`** | Feature-gated `SourceConnector` and DataFusion `TableProvider` implementations: relational DBs (`sqlx 0.9.1` for SQLite & PostgreSQL), REST APIs (`reqwest 0.13.5` -> Arrow `RecordBatch`), upstream MCP federation (`rmcp 3.16.0` client over `stdio` & Streamable HTTP), file/share datasets (Parquet incl. recursive Hive partitions, CSV, JSON/NDJSON + `list_files`/`read_file`), and native DataFusion 56 lakehouse connectors (`OpenTableCatalog`, `DeltaLakeConnector` replaying `_delta_log/*.json`, `IcebergConnector` reading `metadata/*.metadata.json`, snapshot listing, and time travel). |
+| **`hyperd-server`** | `registry` (`UnifiedRegistry` coordinating concurrent startup probing, `Ready`/`Degraded` isolation with secret scrubbing, per-user authorization, cross-source federated SQL, and `moka` TTL + snapshot-aware caching), `audit` (structured scrubbed `hyperd::audit` tracing events), and the single `hyperd` CLI binary (`clap`: `serve --transport http\|stdio`, `validate`, `doctor`, `--log-format pretty\|json`) hosting the `rmcp` MCP server and Axum JWT middleware. |
 
 ---
 
-## 3. Governance & Security Invariants (Parity + Enhancements)
+## 3. Governance & Security Invariants
 
-The rewrite preserves every security guarantee from the legacy Python implementation while closing existing gaps by moving enforcement into DataFusion's execution layer.
+Governance is enforced natively across authentication, configuration, AST policy validation, DataFusion query execution, and confined object storage.
 
-### Legacy Python -> Rust Mapping
+### Governance Module Breakdown
 
-| Legacy Python Module | Target Rust Crate(s) | Preserved Guarantee / Enhancement |
+| Concern | Rust Crate(s) | Enforced Guarantee |
 | :--- | :--- | :--- |
-| `hyperd.auth.context` (`UserContext`) | `hyperd-core::auth` | Immutable caller identity; `has_any_role` / `has_all_roles` fail closed on empty role sets. |
-| `hyperd.auth.jwt` (`JwtAuthenticator`) | `hyperd-core::auth` | Strict JWT verification requiring non-empty subject & tenant claims; adds asymmetric (`RS256`/`ES256`) & JWKS support. |
-| `hyperd.auth.fastapi` | `hyperd-server` | Replaced by Axum `tower` bearer-auth middleware attaching `UserContext` to HTTP request extensions. |
-| `hyperd.registry.config_loader` & `models` | `hyperd-core::config` | Identical YAML schema, `${VAR}` expansion, and `db_config` merging; adds `StorageConfig`, `CatalogConfig`, `TableLocationConfig`, `ScanLimitsConfig`. |
-| `hyperd.registry.authorization` | `hyperd-core::policy` | Source-level `allowed_roles`, tool `allow_tools` / `block_tools` (deny wins), and per-tool `tool_permissions`. |
-| `hyperd.registry.object_filter` | `hyperd-core::policy` | Hierarchical `database -> object -> column` RBAC; AST read-only validation; blocks `SELECT *` on tables with restricted columns; eliminates regex fallback fragility via `sqlparser-rs` across Postgres/MySQL/MSSQL/SQLite/Generic dialects. |
-| `hyperd.registry.unified` (`UnifiedRegistry`) | `hyperd-server::registry` | Concurrent probing, degraded-source isolation, static-schema discovery hiding, tenant+role+args TTL caching (upgraded to `moka` with snapshot/version cache keys). |
-| `hyperd.sandbox.duckdb` (`DuckDBSandbox`) | `hyperd-engine` | Per-request ephemeral DataFusion `SessionContext`, isolated memory pool, timeout cancellation, numeric-string Arrow coercion, zero-copy Arrow path, and `TablePolicy` RLS + masking. |
-| `docs/plans/parquet-and-opentable.md` | `hyperd-engine::storage`, `hyperd-connectors` | Native `object_store` confinement, pushdown-first Parquet/Iceberg/Delta scans, snapshot-aware caching, and role-gated time travel. |
+| Caller identity (`UserContext`) | `hyperd-core::auth` | Immutable caller identity; `has_any_role` / `has_all_roles` fail closed on empty role sets. |
+| JWT authentication (`JwtAuthenticator`) | `hyperd-core::auth` | Strict JWT verification requiring non-empty subject & tenant claims, `exp` validation, and 32-byte min HS secret; supports `HS256`/`RS256`/`ES256`. |
+| HTTP auth middleware | `hyperd-server` | Axum `tower` bearer-auth middleware attaching `UserContext` to HTTP request extensions. |
+| Configuration & secrets | `hyperd-core::config` | Strict YAML schema with `deny_unknown_fields`, `${VAR}` expansion, `db_config` merging, `Secret`, `scrub_secrets()`, and `StorageConfig` / `CatalogConfig` / `TableLocationConfig` / `ScanLimitsConfig`. |
+| Source & tool authorization | `hyperd-core::policy` | Source-level `allowed_roles`, tool `allow_tools` / `block_tools` (deny wins), and per-tool `tool_permissions`. |
+| Object/column RBAC & SQL guardrails | `hyperd-core::policy` | Hierarchical `database -> object -> column` RBAC; AST-only read-only validation; blocks `SELECT *` on tables with restricted columns via `sqlparser 0.64.0` across Postgres/MySQL/MSSQL/SQLite/Generic dialects. |
+| Source registry & caching (`UnifiedRegistry`) | `hyperd-server::registry` | Concurrent probing, degraded-source isolation (with secret scrubbing), static-schema discovery hiding, and `moka` tenant+role+snapshot+args TTL caching. |
+| Query sandbox & execution | `hyperd-engine` | Per-request ephemeral DataFusion `SessionContext`, isolated `FairSpillPool`, timeout cancellation, vectorized Arrow numeric-string coercion, zero-copy Arrow path, and `TablePolicy` RLS + masking. |
+| Storage & lakehouse confinement | `hyperd-engine::storage`, `hyperd-connectors::lakehouse` | Native `object_store` confinement, pushdown-first Parquet/Delta/Iceberg scans, snapshot-aware caching, and role-gated time travel. |
 
 ### Non-Negotiable Security Invariants
 
 1. **Zero-trust DataFusion sessions**
-   - Every query runs in a fresh, request-scoped `SessionContext` with a bounded `FairSpillPool` / `GreedyMemoryPool` and **no** registered external table factories or filesystem URL handlers.
-   - `sqlparser-rs` rejects all non-read statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `COPY`, `ATTACH`, `PRAGMA`, `SET`) and blocks external table/scan function prefixes (`read_`, `parquet_`, `iceberg_`, `delta_`, `sqlite_`, `postgres_`, `http_`).
+   - Every query runs in a fresh, request-scoped `SessionContext` with a bounded `FairSpillPool` and **no** registered external table factories or filesystem URL handlers.
+   - `sqlparser` rejects all non-read statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `COPY`, `ATTACH`, `PRAGMA`, `SET`), rejects multi-statement SQL, and blocks external table/scan function prefixes (`read_`, `parquet_`, `iceberg_`, `delta_`, `sqlite_`, `postgres_`, `http_`).
    - Only pre-authorized `GovernedTableProvider` instances are registered inside the user's session catalog.
 
 2. **Pushdown-first RLS & defense-in-depth (`GovernedTableProvider`)**
-   - **Column projection:** Restricted columns are removed from the logical schema exposed by `GovernedTableProvider`—users cannot even reference or infer them, and `SELECT *` is rejected when restricted columns exist on the referenced table.
+   - **Column projection:** Restricted columns are removed from the logical schema exposed by `GovernedTableProvider`—users cannot reference or infer them, and `SELECT *` is rejected when restricted columns exist on the referenced table.
    - **Row-level security (RLS):** When `TablePolicy` specifies `row_filter_column` + `row_filter_claim`:
-     - If the claim is missing from `UserContext`, inject an unconditional `false` predicate (`1 = 0`, fail-closed) and short-circuit without scanning underlying files when possible.
-     - Otherwise, inject `<row_filter_column> = <claim_literal>` into the inner `TableProvider::scan` filters.
-     - Check `supports_filters_pushdown`: whenever the inner provider reports `Inexact` or `Unsupported`, wrap the resulting physical plan in a DataFusion `FilterExec` enforcing the RLS predicate before returning a single row.
-   - **Column redaction (`masked_columns`):** Preserves legacy Python semantics—if a user holds multiple roles, the **most permissive role wins** (intersection of masked column sets across the user's roles). Redacted columns are replaced with the configured `redaction_value` (e.g., `"***REDACTED***"`) via a projected Arrow expression.
+     - If the claim is missing from `UserContext`, short-circuits with `EmptyExec` (fail-closed, 0 rows) without scanning underlying data.
+     - Otherwise, injects `<row_filter_column> = <claim_literal>` into the inner `TableProvider::scan` filters.
+     - Checks `supports_filters_pushdown`: whenever the inner provider reports `Inexact` or `Unsupported`, wraps the resulting physical plan in a DataFusion `FilterExec` enforcing the RLS predicate before returning a single row.
+   - **Column redaction (`masked_columns`):** If a user holds multiple roles, the **most permissive role wins** (intersection of masked column sets across the user's roles). Redacted columns are replaced with the configured `redaction_value` (e.g., `"***REDACTED***"`) via a projected Arrow expression.
 
 3. **Strict storage confinement (`ConfinedObjectStore`)**
    - Resolves and canonicalizes configured `root_uri` and `allowed_prefixes` at startup.
@@ -98,7 +94,7 @@ The rewrite preserves every security guarantee from the legacy Python implementa
    - Enforces `max_files_per_scan`, `max_bytes_scanned`, and `max_rows_scanned` before/during scanning.
 
 4. **Governance-preserving time travel**
-   - Lakehouse time-travel parameters (`snapshot_id`, `version`, `as_of_timestamp`) are gated by `allow_time_travel_roles`.
+   - Lakehouse time-travel parameters (`snapshot_id`, `version`, `as_of_timestamp_ms`) are gated by `allow_time_travel_roles`.
    - Historical snapshots/versions **always** execute under the *current* `DbConfig` RBAC and `TablePolicy` RLS/masking rules.
 
 ---
@@ -108,8 +104,8 @@ The rewrite preserves every security guarantee from the legacy Python implementa
 ### CLI Surface (`hyperd-server`)
 
 ```bash
-# Multi-tenant network gateway (Streamable HTTP + JWT bearer auth)
-hyperd serve --transport http --bind 0.0.0.0:8080 --config connections.yaml
+# Multi-tenant network gateway (Streamable HTTP + JWT bearer auth + JSON logs)
+hyperd serve --transport http --bind 0.0.0.0:8080 --config connections.yaml --log-format json
 
 # Local single-user/dev MCP server (stdio + explicit identity flags/env)
 hyperd serve --transport stdio --config connections.yaml
@@ -124,58 +120,59 @@ hyperd doctor --config connections.yaml
 ### Transport Auth & Identity
 
 - **Streamable HTTP (`--transport http`):**
-  - Requires `Authorization: Bearer <jwt>` on every MCP request (verified by `hyperd-core::auth`).
-  - Derives an immutable `UserContext` per request; exposes `/healthz` (unauthenticated liveness) and `/readyz` (source readiness summary without secrets).
-  - Applies per-request timeouts, bounded concurrency, and CORS configuration.
+  - Requires `Authorization: Bearer <jwt>` on every `/mcp` request (verified by `hyperd-core::auth`).
+  - Derives an immutable `UserContext` per request; exposes `/healthz` (unauthenticated liveness) and `/readyz` (source readiness summary with secret scrubbing).
+  - Enforces `rmcp` DNS-rebinding `Host` header validation.
 - **`stdio` (`--transport stdio`):**
-  - Reads caller identity from configured environment/CLI flags (e.g., `HYPERD_STDIO_USER_ID`, `HYPERD_STDIO_TENANT_ID`, `HYPERD_STDIO_ROLES`, or a local JWT token via `HYPERD_STDIO_TOKEN`).
-  - Fails closed if no identity is configured unless an explicit dev/local role config is provided.
+  - Reads caller identity from configured environment/CLI flags (`HYPERD_STDIO_USER_ID`, `HYPERD_STDIO_TENANT_ID`, `HYPERD_STDIO_ROLES`, or a local JWT via `HYPERD_STDIO_TOKEN`).
+  - Fails closed if no identity is configured.
 
 ### MCP Tool Catalog
 
 | Tool | Purpose | Governance Behavior |
 | :--- | :--- | :--- |
-| `list_sources` | Lists sources authorized for the caller with current health (`ready` / `degraded`). | Filtered by `source.allowed_roles`. |
-| `search_objects` / `get_schema` | Discovers objects, tables, views, and columns for one or all authorized sources. | Projects only authorized objects & columns; hides sensitive metadata when static schema is defined. |
-| `execute_sql` | Executes read-only SQL against a single source (`source_id`) or across multiple sources (federated mode). | `sqlparser-rs` validation, per-request DataFusion session, `GovernedTableProvider` RLS/masking/projection, timeout & row/byte caps. |
-| `list_files` / `read_file` | Browses and reads governed files from local filesystem or network file share sources. | Enforced by `ConfinedObjectStore`, allowed extensions/prefixes, RBAC, and byte caps. |
-| `list_snapshots` | Lists Iceberg snapshots or Delta versions for a table. | Visible only to sources/roles with `allow_time_travel_roles`. |
-| `<source_id>__<tool_name>` | Proxies authorized dynamic tools from REST APIs and upstream MCP servers. | Enforces `allow_tools` / `block_tools`, `tool_permissions`, and optional response row/column scoping. |
+| `list_sources` | Lists sources authorized for the caller with current health (`ready` / `degraded`). | Filtered by `source.allowed_roles`; degraded error strings scrubbed. |
+| `get_schema` | Discovers objects, tables, views, and columns for an authorized source. | Projects only authorized objects & columns; hides sensitive metadata when static schema is defined. |
+| `execute_sql` | Executes read-only SQL against a single source (`source_id`) or across multiple sources (federated mode), with optional lakehouse time-travel parameters. | `sqlparser` validation, per-request DataFusion session, `GovernedTableProvider` RLS/masking/projection, timeout & row/byte caps. |
+| `list_files` / `read_file` | Browses and reads governed files from local filesystem or network file share sources. | Enforced by `ConfinedObjectStore`, allowed prefixes, RBAC, and byte caps. |
+| `list_snapshots` | Lists Delta versions or Iceberg snapshots for a lakehouse table. | Visible only to sources/roles with `allow_time_travel_roles`. |
+| `<source_id>__<tool_name>` | Proxies authorized dynamic tools from REST APIs and upstream MCP servers. | Enforces `allow_tools` / `block_tools` and `tool_permissions`. |
 
-### Response Guardrails
+### Response & Logging Guardrails
 
-- Bounded row count (`max_result_rows`, default e.g. `10_000`) and serialized payload cap (`max_response_bytes`, returning truncation metadata rather than OOMing MCP clients).
-- Secret scrubbing on all error strings returned to clients and emitted in logs.
+- Bounded row count (`max_result_rows`, default `10_000`) and serialized payload cap (`max_response_bytes`, returning truncation metadata rather than OOMing MCP clients).
+- `scrub_secrets()` applied to all error strings returned to clients, degraded-source statuses, and `hyperd::audit` structured log events (`--log-format json` / `HYPERD_LOG_FORMAT=json`).
 
 ---
 
 ## 5. Lakehouse Architecture & Extensibility
 
-DataFusion's trait architecture maps directly onto a modern open-table lakehouse without bypassing governance:
+DataFusion's trait architecture maps directly onto an open-table lakehouse without bypassing governance:
 
 ```text
 MCP Client (LLM / Agent / App)
         │  Streamable HTTP (JWT) or stdio
         ▼
 ┌──────────────────────────────────────────────────────────┐
-│  hyperd-server (rmcp + Axum)                             │
-│  AuthN (hyperd-core::auth) -> Audit (tracing/OTel)       │
+│  hyperd-server (rmcp 3.16 + Axum 0.8)                    │
+│  AuthN (hyperd-core::auth) -> Audit (hyperd::audit JSON) │
 └─────────────────────────┬────────────────────────────────┘
                           ▼
 ┌──────────────────────────────────────────────────────────┐
 │  hyperd-server::registry (UnifiedRegistry + moka cache)  │
-│  RBAC + sqlparser-rs AST Guardrails (hyperd-core::policy)│
+│  RBAC + sqlparser AST Guardrails (hyperd-core::policy)   │
 └─────────────────────────┬────────────────────────────────┘
                           ▼
 ┌──────────────────────────────────────────────────────────┐
-│  hyperd-engine (Ephemeral DataFusion SessionContext)     │
+│  hyperd-engine (Ephemeral DataFusion 56 SessionContext)  │
 │  GovernedTableProvider (Projection + RLS + Masking)      │
 └───────┬─────────────┬──────────────┬─────────────┬───────┘
         │             │              │             │
         ▼             ▼              ▼             ▼
-  Relational DBs  REST / MCP   Parquet / CSV   Iceberg / Delta
-  (sqlx/tiberius) (reqwest/    JSON (Listing-  (iceberg-rust /
-                   rmcp)       Table)          deltalake)
+  Relational DBs  REST / MCP   Parquet / CSV   Delta / Iceberg
+  (sqlx: SQLite,  (reqwest /   JSON + Hive     (OpenTableCatalog:
+   PostgreSQL)     rmcp)       ListingTable)   _delta_log +
+                                               Iceberg metadata)
                                      │             │
                                      └──────┬──────┘
                                             ▼
@@ -187,96 +184,89 @@ MCP Client (LLM / Agent / App)
                                └─────────────────────────┘
 ```
 
-### How Lakehouse Features Plug In
+### How Lakehouse Features Work
 
-- **Apache Parquet (local, shares, S3/GCS/Azure):** DataFusion `ListingTable` backed by `ConfinedObjectStore` provides Hive partition pruning, footer-only schema discovery, row-group statistics pruning, and column projection out of the box.
-- **Apache Iceberg (`iceberg-rust` + `iceberg-datafusion`):** Catalog adapters (`rest`, `glue`, `hms`, `sql`, `nessie`, `polaris`) wrap Iceberg `TableProvider`s in `GovernedTableProvider`, pushing `DbConfig` column projections and `TablePolicy` RLS predicates down to Iceberg manifest/partition pruning while handling v2 positional/equality delete files.
-- **Delta Lake (`deltalake` / `delta-rs`):** Wraps Delta's native DataFusion `TableProvider` (supporting deletion vectors and statistics pruning) inside `GovernedTableProvider`, backed by `ConfinedObjectStore` for local/cloud storage.
-- **Snapshot-aware caching:** Cache keys in `hyperd-server::registry` incorporate `(tenant_id, sorted_roles, source_id, table_snapshots_or_versions, normalized_args)` so newly committed Iceberg snapshots or Delta versions are never shadowed by stale TTL entries.
-- **Cross-source federation:** A single `execute_sql` call in federated mode registers authorized `GovernedTableProvider`s from multiple sources (e.g., `sales_db.customers`, `warehouse_iceberg.orders`, `events_delta.clicks`) under catalog/schema namespaces inside one ephemeral `SessionContext`.
-- **Future formats (Hudi, Paimon, UniForm/XTable):** Plug in cleanly via a thin `OpenTableCatalog` / `TableProvider` trait adapter inside `hyperd-connectors` without modifying `hyperd-engine`, `hyperd-core::policy`, or `hyperd-server`.
+- **Apache Parquet (local, mounted shares, S3/GCS/Azure):** DataFusion `ListingTable` backed by `ConfinedObjectStore` provides recursive Hive-partitioned directory discovery, footer-only schema discovery, row-group statistics pruning, and column projection out of the box.
+- **Native DataFusion 56 Delta Lake & Apache Iceberg (`OpenTableCatalog`):** Because `datafusion 56.0.0` (`arrow 60.2.0`, `object_store 0.14.3`) is ahead of `deltalake 1.1.2` (`datafusion 55`) and `iceberg-datafusion 0.11.0` (`datafusion 54`), `hyperd-connectors::lakehouse` implements native `_delta_log/*.json` replay (`DeltaLakeConnector`) and `metadata/*.metadata.json` resolution (`IcebergConnector`) directly on DataFusion 56 + `ConfinedObjectStore` behind the `OpenTableCatalog` trait. This eliminates multi-version Arrow/DataFusion dependency conflicts while supporting snapshot/version listing, role-gated time travel (`version`, `snapshot_id`, `as_of_timestamp_ms`), and `GovernedTableProvider` wrapping.
+- **Snapshot-aware caching:** `SourceConnector::snapshot_key()` is wired into `UnifiedRegistry`'s `moka` cache key `(tenant_id, sorted_roles, source_id, snapshot_key, normalized_args)` so newly committed Delta versions or Iceberg snapshots are never shadowed by stale TTL entries.
+- **Cross-source federation:** A single `execute_sql` call in federated mode registers authorized `GovernedTableProvider`s from multiple sources under catalog/schema namespaces inside one ephemeral `SessionContext`.
+- **Future formats & catalogs:** External Iceberg REST/Glue/Polaris catalogs, Delta deletion-vector extensions, Hudi, or Paimon can plug in cleanly behind `OpenTableCatalog` inside `hyperd-connectors` without modifying `hyperd-engine`, `hyperd-core::policy`, or `hyperd-server`.
 
 ---
 
-## 6. Phased Rewrite & Delivery Plan
+## 6. Phased Delivery Summary
 
-### Phase 0 — Archive Python & Scaffold Workspace
-- Create and push a `legacy-python` branch preserving the current Python implementation, tests, and lockfile intact.
-- Replace `main` with the Rust Cargo workspace skeleton (`Cargo.toml`, `rust-toolchain.toml`, empty crate stubs for all 8 crates, `.gitignore` for `target/`).
-- Update `README.md` to reflect the Rust + DataFusion workspace layout and build/test commands.
-- *Consumer migration note:* Any downstream Python workspace consuming `hyperd` as a local editable dependency should either temporarily pin `legacy-python` or transition to calling `hyperd` over MCP once Phase 2 lands.
+### Phase 0 — Scaffold Workspace (✅ complete)
+- Scaffolded the pure-Rust 4-crate Cargo workspace (`Cargo.toml`, `edition = "2024"`, `unsafe_code = "forbid"`).
+- Documented the Rust + DataFusion workspace layout and build/test commands in `README.md`.
 
 ### Phase 1 — Core Governance (`hyperd-core`: `auth`, `config`, `policy`) (✅ complete)
-- Implement `UserContext`, `JwtAuthenticator` (`HS256`/`RS256`/`ES256`, optional JWKS).
-- Implement YAML config loading, `${VAR}` expansion, `db_config` merging, and lakehouse/storage config models.
-- Implement hierarchical RBAC, static schema projection, `sqlparser-rs` AST read-only SQL validation, `SELECT *` blocking, and column filtering.
-- Port all legacy Python `test_auth.py` and registry RBAC/SQL-guardrail tests to Rust `#[cfg(test)]` / integration tests.
+- Implemented `UserContext`, `JwtAuthenticator` (`HS256`/`RS256`/`ES256`, 32-byte min HS secret, required `exp`).
+- Implemented YAML config loading with `deny_unknown_fields`, `${VAR}` expansion, `db_config` merging, `Secret`, and storage/lakehouse config models.
+- Implemented hierarchical RBAC, static schema projection, `sqlparser 0.64.0` AST-only read-only SQL validation, `SELECT *` blocking, and row/column policy resolution.
 
 ### Phase 2 — DataFusion Engine, Registry & MCP Binary (`hyperd-engine`, `hyperd-server`) (✅ complete)
-- Build per-request hardened DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0` + fallback `FilterExec`, most-permissive-role masking), numeric-string Arrow coercion, timeout cancellation, and bounded Arrow -> JSON serialization.
-- Implement `UnifiedRegistry` with concurrent probing, health tracking, static schema projection, and `moka` TTL caching.
-- Implement `hyperd` CLI (`serve`, `validate`, `doctor`) with `rmcp` over both **Streamable HTTP** (Axum JWT middleware) and **`stdio`**.
-- Port `test_sandbox.py` and add end-to-end `rmcp` client tests over both transports.
+- Built per-request hardened DataFusion `56.0.0` `SessionContext` (`FairSpillPool` + `tokio::time::timeout`), `GovernedTableProvider` (projection, fail-closed `EmptyExec` RLS + pushdown + `FilterExec` fallback, most-permissive-role masking), vectorized Arrow numeric-string coercion, and bounded JSON serialization.
+- Implemented `UnifiedRegistry` with concurrent probing, `Ready`/`Degraded` isolation, static schema projection, cross-source `execute_federated_sql`, and `moka` TTL caching.
+- Implemented `hyperd` CLI (`serve`, `validate`, `doctor`) with `rmcp 3.16.0` over both **Streamable HTTP** (Axum JWT middleware + `/healthz` + `/readyz`) and **`stdio`**.
 
 ### Phase 3 — Core Data Source Connectors (`hyperd-engine::storage`, `hyperd-connectors`) (✅ complete)
-- Build `ConfinedObjectStore` (canonical root-prefix confinement, traversal/symlink protection, scan limits).
-- Add **Local FS & mounted network file share** connectors (Parquet, CSV, JSON/NDJSON + `list_files` / `read_file`).
-- Add **REST / HTTP API** connector (`reqwest` -> Arrow `RecordBatch`, dynamic tool registration).
-- Add **Relational DB** connectors (`sqlx` Postgres/SQLite first, followed by MySQL and `tiberius` MSSQL as feature-gated adapters).
-- Add **Upstream MCP federation** (`rmcp` client over `stdio` and Streamable HTTP/SSE).
+- Built `ConfinedObjectStore` over `object_store 0.14.3` (canonical root-prefix confinement, `..`/symlink-escape protection, `allowed_prefixes`, `ScanLimitsConfig`).
+- Added `FileShareConnector` (Parquet, CSV, JSON/NDJSON + built-in `list_files` / `read_file` MCP tools), `RestConnector` (`reqwest 0.13.5`), `SqlConnector` (`sqlx 0.9.1`: SQLite + PostgreSQL), and `McpUpstreamConnector` (`rmcp` client over `stdio` & Streamable HTTP), all auto-wired in `UnifiedRegistry`.
 
 ### Phase 4 — Lakehouse & Federated Analytics (✅ complete)
-- Add Hive-partitioned Parquet datasets over S3/GCS/Azure via `object_store` feature flags.
-- Add **Apache Iceberg** (`iceberg-rust` + `iceberg-datafusion`) and **Delta Lake** (`deltalake`) connectors wrapped in `GovernedTableProvider`.
-- Add snapshot-aware cache keys, `list_snapshots` tool, and role-gated time travel (`snapshot_id`, `version`, `as_of_timestamp`).
-- Enable cross-source federated `execute_sql` across multiple governed sources in one request-scoped DataFusion session.
+- Added cloud `object_store` backends (`cloud-s3`, `cloud-gcs`, `cloud-azure`, `cloud`) to `ConfinedObjectStore`.
+- Added recursive Hive-partitioned Parquet directory support to `FileShareConnector`.
+- Added native DataFusion 56 `OpenTableCatalog`, `DeltaLakeConnector`, and `IcebergConnector`, plus `list_snapshots`, role-gated time travel (`version`, `snapshot_id`, `as_of_timestamp_ms`), and `SourceConnector::snapshot_key()` cache-key integration.
 
 ### Phase 5 — Production Hardening & Packaging (✅ complete)
-- Secret scrubbing across logs, errors, and `hyperd doctor` output.
-- Structured JSON audit logs (`tracing`) + optional OpenTelemetry exporter (`user_id`, `tenant_id`, `source_id`, `tables`, `snapshot_id`/`version`, `files_scanned`, `rows_returned`, `duration_ms`).
-- Memory/timeout/scan-limit stress tests and security regression suite (traversal, symlink escapes, `read_parquet`/`delta_scan` injection, missing-claim RLS, `SELECT *` bypass attempts).
-- Minimal multi-stage Docker image + release binaries for Linux/Windows/macOS.
+- Added `scrub_secrets()` across degraded-source errors, MCP error responses, and audit logs.
+- Added structured `hyperd::audit` logging (`AuditEvent` + `record_audit()`) and `--log-format <pretty|json>` (`HYPERD_LOG_FORMAT`).
+- Added end-to-end security regression tests (`security_regression.rs`) covering secret/DSN scrubbing, missing-claim RLS, `SELECT *` bypasses, multi-statement injection, external scan function injection (`read_parquet`/`delta_scan`/`iceberg_scan`), and `../` path traversal.
+- Added multi-stage `Dockerfile` (`rust:1.95-slim-bookworm` → `gcr.io/distroless/cc-debian12:nonroot`) and `.dockerignore`.
 
 ---
 
 ## 7. Key Crate Dependencies & Feature Flags
 
-| Area | Candidate Crates | Cargo Feature |
+| Area | Pinned Crates | Cargo Feature |
 | :--- | :--- | :--- |
-| Async runtime & HTTP | `tokio`, `axum`, `tower`, `tower-http` | default |
-| MCP server & client | `rmcp` (Streamable HTTP + `stdio` + client) | default (`mcp-client` optional) |
-| Query engine & Arrow | `datafusion`, `arrow`, `parquet` | default |
-| Object storage | `object_store` | default (local); `cloud-s3`, `cloud-gcs`, `cloud-azure` |
-| SQL AST & policy | `sqlparser` | default |
-| Auth & JWT | `jsonwebtoken` (optional JWKS via `reqwest`) | default (`jwks` optional) |
-| Config & CLI | `serde`, `serde_json`, `serde_yaml_ng`, `clap` | default |
-| Caching & observability | `moka`, `tracing`, `tracing-subscriber`, `thiserror`, `anyhow` | default (`otel` optional) |
-| Relational DBs | `sqlx` (`postgres`, `sqlite`, `mysql`), `tiberius` (`mssql`) | `db-postgres`, `db-sqlite`, `db-mysql`, `db-mssql` |
-| REST connector | `reqwest` | `rest` |
-| Lakehouse formats | `iceberg`, `iceberg-datafusion`, `deltalake` | `iceberg`, `delta` (bundle: `lakehouse`) |
-| Direct SMB (future) | Native/protocol SMB adapter over `object_store` | `smb` |
-
-Feature-gating cloud SDKs, DB drivers, and lakehouse crates keeps default builds fast and lightweight, while `--features full` (or container release builds) ships the complete gateway.
+| Async runtime & HTTP | `tokio 1`, `axum 0.8.9`, `tower 0.5`, `http 1` | default |
+| MCP server & client | `rmcp 3.16.0` (Streamable HTTP + `stdio` + client) | default (`mcp-upstream` in `hyperd-connectors`) |
+| Query engine & Arrow | `datafusion 56.0.0` (Arrow `60.2.0`) | default |
+| Object storage | `object_store 0.14.3` | default (local); `cloud-s3`, `cloud-gcs`, `cloud-azure`, `cloud` |
+| SQL AST & policy | `sqlparser 0.64.0` | default |
+| Auth & JWT | `jsonwebtoken 9.3` | default |
+| Config & CLI | `serde 1`, `serde_json 1`, `serde_yaml_ng 0.10.0`, `clap 4.6.10` | default |
+| Caching & observability | `moka 0.12.16`, `tracing 0.1`, `tracing-subscriber 0.3` (`json`, `env-filter`) | default |
+| Relational DBs | `sqlx 0.9.1` (`sqlite`, `postgres`) | `db-sqlite`, `db-postgres` (default) |
+| REST connector | `reqwest 0.13.5` | `rest` (default) |
+| Files & lakehouse | Native DataFusion 56 + `ConfinedObjectStore` (`files`, `_delta_log`, Iceberg metadata) | `files`, `lakehouse` (default) |
 
 ---
 
 ## 8. Verification & Testing Strategy
 
-All unit and integration tests must run offline and deterministically using temporary directories (`tempfile`) and local fakes:
+All unit and integration tests run offline and deterministically using temporary directories (`tempfile`) and local fakes (`wiremock`, in-process SQLite, local Delta/Iceberg fixtures, in-process Axum/rmcp servers). Current suite: **42 passed, 0 failed**.
 
-- **`hyperd-core::auth`:** Expired/tampered JWT rejection, missing `sub`/`tenant_id`, role extraction defaults, `has_any_role`/`has_all_roles` fail-closed behavior, `RS256`/`ES256` verification.
-- **`hyperd-core::config`:** `${VAR}` expansion (including missing var behavior), `db_config` merging, invalid role/path/limit rejection.
-- **`hyperd-core::policy`:** Hierarchical role inheritance, static schema projection, AST rejection of DDL/DML/external scan functions (`read_parquet`, `iceberg_scan`, `delta_scan`), `SELECT *` blocking with restricted columns, multi-statement injection rejection, dialect coverage (Postgres/MySQL/MSSQL/SQLite).
-- **`hyperd-engine`:** Per-request isolation, `GovernedTableProvider` RLS pushdown + `Inexact` fallback `FilterExec`, missing-claim fail-closed `1=0`, most-permissive-role masking intersection, numeric-string coercion, timeout cancellation, memory limit enforcement, Arrow -> JSON truncation metadata.
-- **`hyperd-engine::storage`:** Path traversal (`..`), out-of-prefix URIs, symlink escapes, `max_files_per_scan` / `max_bytes_scanned` enforcement.
-- **`hyperd-connectors`:** Local SQLite DB (`sqlx`), mock HTTP API (`wiremock`), local Parquet/CSV/JSON & Hive partitions, local Iceberg catalog (memory/SQLite), local Delta Lake tables (`deltalake` with updates/deletes/time travel), mock upstream MCP server.
-- **`hyperd-server`:** End-to-end `rmcp` client tests over both `stdio` and Streamable HTTP verifying JWT auth enforcement, `list_sources`, `get_schema`, `execute_sql`, `list_files`/`read_file`, and cross-source joins.
+- **`hyperd-core` (17 tests):** JWT verification (`HS256`/`RS256`/`ES256`, expiry, tampering, missing claims, short secret), YAML config & `${VAR}` expansion, `db_config` merging, example config validation, `scrub_secrets()`, hierarchical RBAC, static schema projection, AST rejection of DDL/DML/multi-statement/external scan functions, and `SELECT *` blocking.
+- **`hyperd-engine` (10 tests):** Per-request isolation, `GovernedTableProvider` RLS pushdown + `FilterExec` fallback, missing-claim fail-closed `EmptyExec`, most-permissive-role masking intersection, numeric-string coercion, timeout/memory limits, bounded JSON serialization, and `ConfinedObjectStore` path traversal / prefix / scan-limit enforcement.
+- **`hyperd-connectors` (7 tests):** Local SQLite DB (`sqlx`), mock HTTP API (`wiremock`), local/Hive Parquet & CSV/JSON files, native Delta Lake & Iceberg snapshots + time travel + `snapshot_key()`.
+- **`hyperd-server` (8 tests):** CLI argument/config parsing, end-to-end `rmcp` client tests over Streamable HTTP (JWT auth, `list_sources`, `get_schema`, `execute_sql`, `list_files`/`read_file`, cross-source joins), and `security_regression` E2E guardrails.
 
 ---
 
-## 9. Open Decisions to Confirm Before Phase 0/1
+## 9. Resolved Decisions & Future Extensions
 
-1. **Rust toolchain & edition:** Target Rust **edition 2024** (local toolchain is `rustc 1.96.0`) and define an MSRV policy?
-2. **Phase 3 relational DB driver priority:** Start with **PostgreSQL + SQLite** first (`sqlx`), then add **MySQL** and **MSSQL (`tiberius`)**?
-3. **File share (SMB) strategy:** Support **OS-mounted local/network paths** (NFS/SMB/local FS) in Phase 3 first, deferring direct `smb://` client auth (NTLM/Kerberos) until needed?
-4. **Upstream Python consumer transition:** Pin existing Python consumers to the `legacy-python` branch temporarily, or wait to cut them over directly to the `hyperd` MCP endpoint after Phase 2?
+### Resolved Decisions
+1. **Rust toolchain & edition:** Rust **edition 2024**, MSRV **`1.95`**, workspace-wide `unsafe_code = "forbid"`.
+2. **Workspace layout:** Consolidated from 8 sketched crates to **4 crates** (`hyperd-core`, `hyperd-engine`, `hyperd-connectors`, `hyperd-server`).
+3. **Relational DB priority:** Shipped **SQLite + PostgreSQL** (`sqlx 0.9.1`) first.
+4. **File shares:** Shipped **OS-mounted local/network paths** (NFS/SMB/local FS) via `ConfinedObjectStore`.
+5. **Lakehouse engine alignment:** Implemented native DataFusion 56 `_delta_log` and Iceberg metadata readers behind `OpenTableCatalog` to avoid multi-version DataFusion/Arrow conflicts.
+
+### Potential Future Extensions
+- Additional relational DB adapters (`db-mysql` via `sqlx`, `db-mssql` via `tiberius`).
+- Direct protocol SMB (`smb://`) client adapter with NTLM/Kerberos auth.
+- Remote JWKS endpoint fetching (`jwks` feature) and OpenTelemetry OTLP exporter (`otel` feature).
+- External Iceberg catalog adapters (REST, Glue, Polaris, Nessie) and upstream `deltalake`/`iceberg-datafusion` upgrades once aligned on DataFusion 56+.

@@ -9,12 +9,3 @@
 # OS / Editor
 .DS_Store
 Thumbs.db
-
-# Local legacy Python artifacts
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-dist/
-build/

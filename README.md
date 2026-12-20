@@ -2,8 +2,7 @@
 
 **hyperd** is a **single, governed Model Context Protocol (MCP) endpoint** written in **Rust** and powered by **Apache DataFusion**. It is designed to unify heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and open lakehouse tables—behind one policy-enforced binary supporting both **Streamable HTTP** (multi-tenant JWT) and **`stdio`** transports.
 
-> **Status:** Phases 0–5 of the Rust + Apache DataFusion rewrite are complete (`hyperd-core`, `hyperd-engine`, `hyperd-connectors`, `hyperd-server`, structured JSON audit logging, secret scrubbing, security regression suite, and multi-stage `Dockerfile`; see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
-> **Legacy Python Library:** The previous Python implementation (`hyperd`) is archived on the [`legacy-python`](https://github.com/svamrish/hyperd/tree/legacy-python) branch.
+> **Status:** Phases 0–5 are complete (`hyperd-core`, `hyperd-engine`, `hyperd-connectors`, `hyperd-server`, structured JSON audit logging, secret scrubbing, security regression suite, and multi-stage `Dockerfile`; see [architecture doc](docs/plans/rust-datafusion-architecture.md)).
 
 ## Workspace Architecture
 
@@ -66,10 +65,9 @@ docker run --rm -p 8080:8080 \
   hyperd:latest
 ```
 
-## Roadmap & Plans
+## Architecture & Docs
 
-- [Rust + DataFusion Architecture & Rewrite Plan](docs/plans/rust-datafusion-architecture.md) — Full workspace design, governance invariants, MCP contract, lakehouse integration, and Phases 0–5 delivery plan.
-- [Parquet & Open Table Format Support Plan](docs/plans/parquet-and-opentable.md) — Earlier Python-era lakehouse plan superseded by and folded into Phases 3–4 of the Rust + DataFusion plan.
+- [Rust + DataFusion Architecture](docs/plans/rust-datafusion-architecture.md) — Full workspace design, governance invariants, MCP contract, lakehouse integration, and Phases 0–5 delivery summary.
 
 ## License
 
