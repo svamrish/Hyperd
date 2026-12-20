@@ -1,11 +1,223 @@
-//! Source connectors for `hyperd`.
+//! Source connector abstractions and in-memory test connector for `hyperd`.
 //!
 //! Planned Phase 3–4 scope: feature-gated adapters for relational databases, REST/HTTP APIs,
 //! upstream MCP servers, local filesystems & mounted file shares, Apache Parquet,
 //! Apache Iceberg, and Delta Lake.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::datasource::{MemTable, TableProvider};
+use hyperd_core::auth::UserContext;
+use hyperd_core::config::SourceConfig;
+use hyperd_core::policy::{can_access_column, match_db_object};
+use hyperd_engine::coercion::coerce_batches;
+use hyperd_engine::{EngineConfig, EngineError, GovernedEngine, QueryResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
 /// Crate identifier for workspace diagnostics.
 pub const CRATE_NAME: &str = "hyperd-connectors";
+
+/// Descriptor for a tool discovered on a source connector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDescriptor {
+    pub source_id: String,
+    pub name: String,
+    pub raw_name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// Output of probing a connector during startup.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeResult {
+    pub tools: Vec<ToolDescriptor>,
+    pub cached_schema: Option<Vec<Value>>,
+}
+
+/// Errors returned by [`SourceConnector`] implementations.
+#[derive(Debug, Error)]
+pub enum ConnectorError {
+    #[error("Connector '{source_id}' probe failed: {message}")]
+    ProbeFailed { source_id: String, message: String },
+    #[error("Unsupported tool '{tool}' on source '{source_id}'")]
+    UnsupportedTool { source_id: String, tool: String },
+    #[error("Invalid tool arguments: {0}")]
+    InvalidArguments(String),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Extensible async interface implemented by every data source connector.
+#[async_trait]
+pub trait SourceConnector: Send + Sync {
+    /// Discover available tools and optional cached schema metadata.
+    async fn probe(&self) -> Result<ProbeResult, ConnectorError>;
+
+    /// Execute a raw (unprefixed) tool on this source on behalf of `user`.
+    async fn call_tool(
+        &self,
+        raw_name: &str,
+        arguments: &Map<String, Value>,
+        user: &UserContext,
+    ) -> Result<QueryResult, ConnectorError>;
+
+    /// Optional DataFusion [`TableProvider`]s exposed by this source for federated SQL queries.
+    /// Keys are logical table names (registered as `<source_id>_<table>` or `<table>`).
+    fn table_providers(&self) -> BTreeMap<String, Arc<dyn TableProvider>> {
+        BTreeMap::new()
+    }
+
+    /// Whether this connector maintains a persistent upstream session.
+    fn is_persistent(&self) -> bool {
+        false
+    }
+
+    /// Release underlying connections/resources cleanly.
+    async fn close(&self) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+}
+
+/// In-memory governed connector backed by DataFusion [`MemTable`]s.
+/// Useful for unit/integration testing and static datasets.
+pub struct MemoryConnector {
+    source: SourceConfig,
+    tables: BTreeMap<String, Arc<dyn TableProvider>>,
+    engine_config: EngineConfig,
+}
+
+impl MemoryConnector {
+    pub fn new(source: SourceConfig) -> Self {
+        Self {
+            source,
+            tables: BTreeMap::new(),
+            engine_config: EngineConfig::default(),
+        }
+    }
+
+    pub fn with_engine_config(mut self, config: EngineConfig) -> Self {
+        self.engine_config = config;
+        self
+    }
+
+    /// Add an Arrow table under `table_name`.
+    pub fn add_batches(
+        mut self,
+        table_name: impl Into<String>,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Self, EngineError> {
+        let coerced = coerce_batches(batches)?;
+        let schema = coerced.first().map(RecordBatch::schema).ok_or_else(|| {
+            EngineError::Serialization("Cannot add empty batches without schema".to_owned())
+        })?;
+        let mem = Arc::new(MemTable::try_new(schema, vec![coerced])?);
+        self.tables.insert(table_name.into(), mem);
+        Ok(self)
+    }
+
+    /// Add JSON rows under `table_name`.
+    pub fn add_json_rows(
+        self,
+        table_name: impl Into<String>,
+        rows: &[Value],
+    ) -> Result<Self, EngineError> {
+        let batches = hyperd_engine::coercion::json_rows_to_batches(rows)?;
+        self.add_batches(table_name, batches)
+    }
+}
+
+#[async_trait]
+impl SourceConnector for MemoryConnector {
+    async fn probe(&self) -> Result<ProbeResult, ConnectorError> {
+        let mut schema_rows = Vec::new();
+        for (name, provider) in &self.tables {
+            let cols: Vec<Value> = provider
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| json!({ "name": f.name(), "type": format!("{}", f.data_type()) }))
+                .collect();
+            schema_rows.push(json!({
+                "name": name,
+                "type": "table",
+                "columns": cols,
+            }));
+        }
+
+        let tools = vec![ToolDescriptor {
+            source_id: self.source.id.clone(),
+            name: format!("{}__execute_sql", self.source.id),
+            raw_name: "execute_sql".to_owned(),
+            description: format!("Execute read-only SQL against {}", self.source.id),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "Read-only SQL SELECT query" }
+                },
+                "required": ["sql"]
+            }),
+        }];
+
+        Ok(ProbeResult {
+            tools,
+            cached_schema: Some(schema_rows),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        raw_name: &str,
+        arguments: &Map<String, Value>,
+        user: &UserContext,
+    ) -> Result<QueryResult, ConnectorError> {
+        if raw_name != "execute_sql" {
+            return Err(ConnectorError::UnsupportedTool {
+                source_id: self.source.id.clone(),
+                tool: raw_name.to_owned(),
+            });
+        }
+        let sql = arguments
+            .get("sql")
+            .or_else(|| arguments.get("query"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ConnectorError::InvalidArguments("Missing 'sql' string argument".to_owned())
+            })?;
+
+        let mut engine = GovernedEngine::new(user.clone(), self.engine_config.clone())?;
+        for (table_name, provider) in &self.tables {
+            let policy = self.source.policies.get(table_name);
+            let allowed_cols: Option<BTreeSet<String>> = match_db_object(&self.source, table_name)
+                .filter(|obj| !obj.columns.is_empty())
+                .map(|obj| {
+                    obj.columns
+                        .iter()
+                        .filter(|col| can_access_column(&self.source, obj, col, user))
+                        .map(|col| col.name.clone())
+                        .collect()
+                });
+            engine.register_provider(
+                table_name,
+                Arc::clone(provider),
+                policy,
+                allowed_cols.as_ref(),
+            )?;
+        }
+
+        Ok(engine.execute_json(sql).await?)
+    }
+
+    fn table_providers(&self) -> BTreeMap<String, Arc<dyn TableProvider>> {
+        self.tables.clone()
+    }
+}
 
 #[cfg(test)]
 mod tests {

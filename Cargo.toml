@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/svamrish/hyperd"
 description = "Single governed MCP endpoint unifying relational databases, APIs, network file shares, filesystems, and lakehouse data with RBAC, row/column security, and Apache DataFusion"
@@ -21,13 +21,27 @@ hyperd-engine = { path = "crates/engine" }
 hyperd-connectors = { path = "crates/connectors" }
 hyperd-server = { path = "crates/server" }
 
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+datafusion = "56.0.0"
+futures = "0.3"
+http = "1"
+jsonwebtoken = "9.3"
+moka = { version = "0.12.16", features = ["future"] }
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10.0"
-thiserror = "2"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
-jsonwebtoken = "9.3"
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-std", "net", "signal", "sync"] }
+tokio-util = "0.7"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

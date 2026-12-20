@@ -212,7 +212,7 @@ MCP Client (LLM / Agent / App)
 - Implement hierarchical RBAC, static schema projection, `sqlparser-rs` AST read-only SQL validation, `SELECT *` blocking, and column filtering.
 - Port all legacy Python `test_auth.py` and registry RBAC/SQL-guardrail tests to Rust `#[cfg(test)]` / integration tests.
 
-### Phase 2 — DataFusion Engine, Registry & MCP Binary (`hyperd-engine`, `hyperd-server`)
+### Phase 2 — DataFusion Engine, Registry & MCP Binary (`hyperd-engine`, `hyperd-server`) (✅ complete)
 - Build per-request hardened DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0` + fallback `FilterExec`, most-permissive-role masking), numeric-string Arrow coercion, timeout cancellation, and bounded Arrow -> JSON serialization.
 - Implement `UnifiedRegistry` with concurrent probing, health tracking, static schema projection, and `moka` TTL caching.
 - Implement `hyperd` CLI (`serve`, `validate`, `doctor`) with `rmcp` over both **Streamable HTTP** (Axum JWT middleware) and **`stdio`**.

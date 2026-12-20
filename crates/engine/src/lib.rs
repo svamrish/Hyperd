@@ -1,12 +1,20 @@
 //! Hardened Apache DataFusion execution engine and confined storage for `hyperd`.
 //!
-//! Planned Phase 2 scope: per-request ephemeral `SessionContext` with isolated memory pool,
-//! timeout cancellation, `GovernedTableProvider` (projection, fail-closed RLS `1=0` + fallback
-//! `FilterExec`, most-permissive-role column masking), and bounded Arrow-to-JSON serialization.
-//!
-//! Planned Phase 3 scope: [`storage`] (`ConfinedObjectStore` over `object_store`).
+//! Provides per-request isolated [`GovernedEngine`] sessions, pushdown-first
+//! [`GovernedTableProvider`] (column projection, fail-closed RLS, role-based column masking),
+//! vectorized Arrow numeric-string coercion, and bounded Arrow-to-JSON serialization.
 
+pub mod coercion;
+pub mod config;
+pub mod provider;
+pub mod sandbox;
+pub mod serialize;
 pub mod storage;
+
+pub use config::EngineConfig;
+pub use provider::GovernedTableProvider;
+pub use sandbox::{EngineError, GovernedEngine};
+pub use serialize::{QueryResult, batches_to_json_result};
 
 /// Crate identifier for workspace diagnostics.
 pub const CRATE_NAME: &str = "hyperd-engine";

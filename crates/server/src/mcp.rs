@@ -1,0 +1,242 @@
+//! Model Context Protocol (`rmcp`) server handler exposing `hyperd` as a single governed
+//! endpoint over both Streamable HTTP (per-request JWT) and `stdio`.
+
+use std::sync::Arc;
+
+use hyperd_core::auth::UserContext;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+use serde_json::{Map, Value, json};
+use tracing::{info, warn};
+
+use crate::registry::{RegistryError, UnifiedRegistry};
+
+/// `rmcp` [`ServerHandler`] backed by a shared [`UnifiedRegistry`].
+///
+/// In Streamable HTTP mode, caller identity is resolved per request from the `UserContext`
+/// injected into `http::request::Parts` by the JWT middleware. In `stdio` mode, `static_user`
+/// provides the caller identity.
+#[derive(Clone)]
+pub struct HyperdMcpServer {
+    registry: Arc<UnifiedRegistry>,
+    static_user: Option<UserContext>,
+}
+
+impl HyperdMcpServer {
+    /// Create a server for multi-tenant Streamable HTTP (requires JWT middleware to attach
+    /// [`UserContext`] to each request).
+    pub fn new_http(registry: Arc<UnifiedRegistry>) -> Self {
+        Self {
+            registry,
+            static_user: None,
+        }
+    }
+
+    /// Create a server for `stdio` transport with a fixed caller [`UserContext`].
+    pub fn new_stdio(registry: Arc<UnifiedRegistry>, user: UserContext) -> Self {
+        Self {
+            registry,
+            static_user: Some(user),
+        }
+    }
+
+    fn resolve_user(&self, context: &RequestContext<RoleServer>) -> Result<UserContext, McpError> {
+        if let Some(parts) = context.extensions.get::<http::request::Parts>()
+            && let Some(user) = parts.extensions.get::<UserContext>()
+        {
+            return Ok(user.clone());
+        }
+        if let Some(user) = &self.static_user {
+            return Ok(user.clone());
+        }
+        Err(McpError::invalid_request(
+            "Unauthenticated request: missing caller UserContext.",
+            None,
+        ))
+    }
+
+    fn builtin_tools() -> Vec<Tool> {
+        vec![
+            make_tool(
+                "list_sources",
+                "List data sources authorized for the current caller along with live readiness status.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            make_tool(
+                "get_schema",
+                "Return RBAC-filtered schemas (tables, views, and permitted columns) for one or all authorized sources.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "source_id": {
+                            "type": "string",
+                            "description": "Optional source ID to filter schemas"
+                        }
+                    }
+                }),
+            ),
+            make_tool(
+                "execute_sql",
+                "Execute a governed, read-only SQL SELECT query against a single source (when source_id is given) or federated across authorized sources.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string", "description": "Read-only SQL SELECT query" },
+                        "source_id": {
+                            "type": "string",
+                            "description": "Optional target source ID; omit for cross-source federated query"
+                        }
+                    },
+                    "required": ["sql"]
+                }),
+            ),
+        ]
+    }
+}
+
+fn make_tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+    let map = match schema {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    Tool::new(name, description, Arc::new(map))
+}
+
+fn json_tool_result(val: &impl serde::Serialize) -> Result<CallToolResponse, McpError> {
+    let text = serde_json::to_string_pretty(val)
+        .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+    Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+        ContentBlock::text(text),
+    ])))
+}
+
+fn registry_err_to_mcp(err: RegistryError) -> McpError {
+    match err {
+        RegistryError::AccessDenied(msg) => McpError::invalid_request(msg, None),
+        RegistryError::Policy(p) => McpError::invalid_request(p.to_string(), None),
+        RegistryError::InvalidToolName(msg) | RegistryError::UnknownSource(msg) => {
+            McpError::invalid_params(msg, None)
+        }
+        other => McpError::internal_error(other.to_string(), None),
+    }
+}
+
+impl ServerHandler for HyperdMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
+        info.server_info = Implementation::new("hyperd", env!("CARGO_PKG_VERSION"));
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.instructions = Some(
+            "hyperd is a single governed MCP endpoint unifying relational databases, APIs, files, and lakehouse tables under RBAC, RLS, and read-only SQL guardrails."
+                .to_owned(),
+        );
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let user = self.resolve_user(&context)?;
+        let mut tools = Self::builtin_tools();
+
+        for desc in self.registry.get_tools_for_user(&user, None) {
+            let schema_map = match desc.input_schema {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            tools.push(Tool::new(desc.name, desc.description, Arc::new(schema_map)));
+        }
+
+        Ok(ListToolsResult {
+            tools,
+            ..ListToolsResult::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let user = self.resolve_user(&context)?;
+        let args = request.arguments.unwrap_or_default();
+        let tool_name = request.name.as_ref();
+
+        info!(
+            user_id = %user.user_id(),
+            tenant_id = %user.tenant_id(),
+            tool = %tool_name,
+            "mcp call_tool"
+        );
+
+        match tool_name {
+            "list_sources" => {
+                let sources = self.registry.get_sources_for_user(&user);
+                json_tool_result(&json!({ "sources": sources }))
+            }
+            "get_schema" => {
+                let filter = args
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.to_owned()]);
+                let schemas = self
+                    .registry
+                    .get_cached_schemas_for_user(&user, filter.as_deref());
+                json_tool_result(&json!({ "schemas": schemas }))
+            }
+            "execute_sql" => {
+                let sql = args.get("sql").and_then(Value::as_str).ok_or_else(|| {
+                    McpError::invalid_params("Missing required 'sql' string.", None)
+                })?;
+
+                let result = if let Some(source_id) = args.get("source_id").and_then(Value::as_str)
+                {
+                    let qualified = format!("{source_id}__execute_sql");
+                    let mut sql_args = Map::new();
+                    sql_args.insert("sql".to_owned(), Value::String(sql.to_owned()));
+                    self.registry.call_tool(&qualified, &sql_args, &user).await
+                } else {
+                    self.registry.execute_federated_sql(sql, &user).await
+                };
+
+                match result {
+                    Ok(res) => json_tool_result(&res),
+                    Err(err) => {
+                        warn!(
+                            user_id = %user.user_id(),
+                            tenant_id = %user.tenant_id(),
+                            error = %err,
+                            "execute_sql rejected or failed"
+                        );
+                        Err(registry_err_to_mcp(err))
+                    }
+                }
+            }
+            qualified if qualified.contains("__") => {
+                match self.registry.call_tool(qualified, &args, &user).await {
+                    Ok(res) => json_tool_result(&res),
+                    Err(err) => {
+                        warn!(
+                            user_id = %user.user_id(),
+                            tenant_id = %user.tenant_id(),
+                            tool = %qualified,
+                            error = %err,
+                            "dynamic tool rejected or failed"
+                        );
+                        Err(registry_err_to_mcp(err))
+                    }
+                }
+            }
+            unknown => Err(McpError::invalid_params(
+                format!("Unknown tool: {unknown}"),
+                None,
+            )),
+        }
+    }
+}
