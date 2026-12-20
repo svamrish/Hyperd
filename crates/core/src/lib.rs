@@ -1,5 +1,9 @@
-//! Core governance primitives for `hyperd`: identity (`auth`), configuration (`config`),
-//! and authorization/SQL guardrail policy (`policy`).
+//! Core governance primitives for `hyperd`: identity ([`auth`]), configuration ([`config`]),
+//! and authorization/SQL guardrail policy ([`policy`]).
+
+pub mod auth;
+pub mod config;
+pub mod policy;
 
 /// Crate identifier for workspace diagnostics.
 pub const CRATE_NAME: &str = "hyperd-core";

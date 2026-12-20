@@ -1,0 +1,14 @@
+//! Configuration models, `${VAR}` expansion, and `db_config` YAML loading.
+
+mod env;
+mod loader;
+mod models;
+mod secret;
+
+pub use env::expand_env_vars;
+pub use loader::{ConfigError, ConfigLoader};
+pub use models::{
+    CatalogConfig, ColumnConfig, ConnectionsFile, DbConfig, DbObjectConfig, ScanLimitsConfig,
+    SourceConfig, SqlDialect, StorageConfig, TableLocationConfig, TablePolicy,
+};
+pub use secret::Secret;

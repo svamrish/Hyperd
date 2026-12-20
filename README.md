@@ -2,7 +2,7 @@
 
 **hyperd** is a **single, governed Model Context Protocol (MCP) endpoint** written in **Rust** and powered by **Apache DataFusion**. It is designed to unify heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and open lakehouse tables—behind one policy-enforced binary supporting both **Streamable HTTP** (multi-tenant JWT) and **`stdio`** transports.
 
-> **Status:** Phase 0 Cargo workspace scaffold is complete. Core governance, DataFusion execution, MCP server, and connectors are being built incrementally across Phases 1–5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
+> **Status:** Phase 0 (4-crate Cargo workspace) and **Phase 1** (`hyperd-core`: auth, config, policy) are complete. DataFusion execution, MCP server, and connectors follow in Phases 2–5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
 > **Legacy Python Library:** The previous Python implementation (`hyperd`) is archived on the [`legacy-python`](https://github.com/svamrish/hyperd/tree/legacy-python) branch.
 
 ## Workspace Architecture
@@ -11,7 +11,7 @@ All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hype
 
 | Crate | Purpose | Planned Phase |
 | :--- | :--- | :--- |
-| [`hyperd-core`](crates/core) | `auth` (immutable `UserContext`, JWT verification), `config` (YAML models, `${VAR}` expansion, `db_config` merging), and `policy` (hierarchical RBAC, static schema projection, `sqlparser-rs` AST SQL guardrails, row/column policies) | Phase 1 |
+| [`hyperd-core`](crates/core) | `auth` (immutable `UserContext`, JWT verification), `config` (YAML models, `${VAR}` expansion, `db_config` merging), and `policy` (hierarchical RBAC, static schema projection, `sqlparser-rs` AST SQL guardrails, row/column policies) | Phase 1 (✅ complete) |
 | [`hyperd-engine`](crates/engine) | Hardened per-request DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0`, masking), bounded Arrow-to-JSON, and `storage` (`ConfinedObjectStore` over `object_store`) | Phases 2–3 |
 | [`hyperd-connectors`](crates/connectors) | Feature-gated adapters for SQL DBs, REST APIs, upstream MCP servers, files/shares, Parquet, Iceberg, and Delta Lake | Phases 3–4 |
 | [`hyperd-server`](crates/server) | `registry` (`UnifiedRegistry` probing, health, catalog projection, federation, `moka` TTL/snapshot caching), `hyperd` CLI (`serve`, `validate`, `doctor`), and `rmcp` MCP server (Streamable HTTP + `stdio`) | Phase 2 |
@@ -25,6 +25,22 @@ All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hype
 | **Relational Databases** | `sqlx` (PostgreSQL, SQLite, MySQL) and `tiberius` (MSSQL) feature-gated connectors | Phase 3 |
 | **Upstream MCP Servers** | `rmcp` client federation over `stdio` and Streamable HTTP/SSE | Phase 3 |
 | **Parquet & Open Table Formats** | Cloud Hive-partitioned Parquet, Apache Iceberg (`iceberg-rust`), and Delta Lake (`deltalake`) with pushdown & time travel | Phase 4 |
+
+## Using `hyperd-core`
+
+```rust
+use hyperd_core::auth::JwtAuthenticator;
+use hyperd_core::config::ConfigLoader;
+use hyperd_core::policy::validate_sql_for_user;
+
+let auth = JwtAuthenticator::hs256(b"replace-with-a-32-byte-or-longer-secret")?;
+let user = auth.decode(bearer_token)?;
+
+let config = ConfigLoader::new("examples/connections.yaml").load()?;
+let source = &config.sources[0];
+
+validate_sql_for_user("SELECT order_id, region FROM public.sales_summary", source, &user)?;
+```
 
 ## Development
 

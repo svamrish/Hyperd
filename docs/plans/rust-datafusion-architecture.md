@@ -206,7 +206,7 @@ MCP Client (LLM / Agent / App)
 - Update `README.md` to reflect the Rust + DataFusion workspace layout and build/test commands.
 - *Consumer migration note:* Any downstream Python workspace consuming `hyperd` as a local editable dependency should either temporarily pin `legacy-python` or transition to calling `hyperd` over MCP once Phase 2 lands.
 
-### Phase 1 — Core Governance (`hyperd-core`: `auth`, `config`, `policy`)
+### Phase 1 — Core Governance (`hyperd-core`: `auth`, `config`, `policy`) (✅ complete)
 - Implement `UserContext`, `JwtAuthenticator` (`HS256`/`RS256`/`ES256`, optional JWKS).
 - Implement YAML config loading, `${VAR}` expansion, `db_config` merging, and lakehouse/storage config models.
 - Implement hierarchical RBAC, static schema projection, `sqlparser-rs` AST read-only SQL validation, `SELECT *` blocking, and column filtering.
