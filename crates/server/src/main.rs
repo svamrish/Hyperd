@@ -62,6 +62,10 @@ enum Command {
         /// Optional JWT bearer token for stdio transport (decoded using --jwt-secret).
         #[arg(long, env = "HYPERD_STDIO_TOKEN")]
         stdio_token: Option<String>,
+
+        /// Log output format (`pretty` or `json` for structured production audit logs).
+        #[arg(long, value_enum, env = "HYPERD_LOG_FORMAT", default_value_t = LogFormat::Pretty)]
+        log_format: LogFormat,
     },
 
     /// Validate connections.yaml, ${VAR} expansion, db_config merging, and source IDs.
@@ -85,13 +89,37 @@ enum Transport {
     Stdio,
 }
 
-fn init_tracing(to_stderr: bool) {
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LogFormat {
+    Pretty,
+    Json,
+}
+
+fn init_tracing(to_stderr: bool, format: LogFormat) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    if to_stderr {
-        let _ = builder.with_writer(std::io::stderr).try_init();
-    } else {
-        let _ = builder.try_init();
+    match (to_stderr, format) {
+        (true, LogFormat::Json) => {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        (false, LogFormat::Json) => {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .try_init();
+        }
+        (true, LogFormat::Pretty) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        (false, LogFormat::Pretty) => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
     }
 }
 
@@ -112,7 +140,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Doctor { config } => {
-            init_tracing(true);
+            init_tracing(true, LogFormat::Pretty);
             let loaded = ConfigLoader::new(&config)
                 .load()
                 .with_context(|| format!("Failed to load '{}'", config.display()))?;
@@ -135,8 +163,9 @@ async fn main() -> Result<()> {
             stdio_tenant_id,
             stdio_roles,
             stdio_token,
+            log_format,
         } => {
-            init_tracing(matches!(transport, Transport::Stdio));
+            init_tracing(matches!(transport, Transport::Stdio), log_format);
             let loaded = ConfigLoader::new(&config)
                 .load()
                 .with_context(|| format!("Failed to load '{}'", config.display()))?;

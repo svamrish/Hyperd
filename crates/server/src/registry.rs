@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures::future::join_all;
 use hyperd_connectors::{ConnectorError, SourceConnector, ToolDescriptor};
 use hyperd_core::auth::UserContext;
-use hyperd_core::config::{ConnectionsFile, SourceConfig};
+use hyperd_core::config::{ConnectionsFile, SourceConfig, scrub_secrets};
 use hyperd_core::policy::{
     PolicyError, build_user_schema, can_access_column, can_access_source, can_call_tool,
     disallowed_columns_for_query, filter_schema_objects, has_object_restrictions, is_tool_exposed,
@@ -205,7 +205,7 @@ impl UnifiedRegistry {
                     return;
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = scrub_secrets(&err.to_string());
                     warn!(source_id = %src.id, error = %msg, "connector initialization failed");
                     if let Ok(mut st) = self.state.write() {
                         st.degraded_sources.insert(src.id.clone(), msg);
@@ -241,7 +241,7 @@ impl UnifiedRegistry {
                 );
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = scrub_secrets(&err.to_string());
                 warn!(source_id = %src.id, error = %msg, "source degraded");
                 if let Ok(mut st) = self.state.write() {
                     st.degraded_sources.insert(src.id.clone(), msg);

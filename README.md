@@ -2,7 +2,7 @@
 
 **hyperd** is a **single, governed Model Context Protocol (MCP) endpoint** written in **Rust** and powered by **Apache DataFusion**. It is designed to unify heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and open lakehouse tables—behind one policy-enforced binary supporting both **Streamable HTTP** (multi-tenant JWT) and **`stdio`** transports.
 
-> **Status:** Phases 0–4 are complete: 4-crate Cargo workspace, `hyperd-core` (auth, config, policy), `hyperd-engine` (Apache DataFusion + `GovernedTableProvider` + `ConfinedObjectStore` with optional S3/GCS/Azure), `hyperd-connectors` (files/mounted shares, Hive-partitioned Parquet, Delta Lake, Apache Iceberg, REST, SQLite/PostgreSQL, upstream MCP federation), and `hyperd-server` (`UnifiedRegistry` with snapshot-aware caching & federation, `rmcp` Streamable HTTP + `stdio`, `hyperd` CLI). Production hardening (secret scrubbing, JSON audit/OTel, Docker packaging) follows in Phase 5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
+> **Status:** Phases 0–5 of the Rust + Apache DataFusion rewrite are complete (`hyperd-core`, `hyperd-engine`, `hyperd-connectors`, `hyperd-server`, structured JSON audit logging, secret scrubbing, security regression suite, and multi-stage `Dockerfile`; see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
 > **Legacy Python Library:** The previous Python implementation (`hyperd`) is archived on the [`legacy-python`](https://github.com/svamrish/hyperd/tree/legacy-python) branch.
 
 ## Workspace Architecture
@@ -55,6 +55,16 @@ PG_PASSWORD=example cargo run -p hyperd-server -- validate --config examples/con
 ```
 
 Example YAML configurations live in [`examples/connections.yaml`](examples/connections.yaml) and [`examples/db_configs/example_db.yaml`](examples/db_configs/example_db.yaml).
+
+## Docker
+
+```bash
+docker build -t hyperd:latest .
+docker run --rm -p 8080:8080 \
+  -e HYPERD_JWT_SECRET="replace-with-a-32-byte-or-longer-secret" \
+  -v "$(pwd)/examples:/etc/hyperd:ro" \
+  hyperd:latest
+```
 
 ## Roadmap & Plans
 

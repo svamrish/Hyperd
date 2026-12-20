@@ -231,7 +231,7 @@ MCP Client (LLM / Agent / App)
 - Add snapshot-aware cache keys, `list_snapshots` tool, and role-gated time travel (`snapshot_id`, `version`, `as_of_timestamp`).
 - Enable cross-source federated `execute_sql` across multiple governed sources in one request-scoped DataFusion session.
 
-### Phase 5 — Production Hardening & Packaging
+### Phase 5 — Production Hardening & Packaging (✅ complete)
 - Secret scrubbing across logs, errors, and `hyperd doctor` output.
 - Structured JSON audit logs (`tracing`) + optional OpenTelemetry exporter (`user_id`, `tenant_id`, `source_id`, `tables`, `snapshot_id`/`version`, `files_scanned`, `rows_returned`, `duration_ms`).
 - Memory/timeout/scan-limit stress tests and security regression suite (traversal, symlink escapes, `read_parquet`/`delta_scan` injection, missing-claim RLS, `SELECT *` bypass attempts).

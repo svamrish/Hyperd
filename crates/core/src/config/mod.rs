@@ -11,4 +11,4 @@ pub use models::{
     CatalogConfig, ColumnConfig, ConnectionsFile, DbConfig, DbObjectConfig, ScanLimitsConfig,
     SourceConfig, SqlDialect, StorageConfig, TableLocationConfig, TablePolicy,
 };
-pub use secret::Secret;
+pub use secret::{Secret, scrub_secrets};

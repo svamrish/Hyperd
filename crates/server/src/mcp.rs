@@ -2,8 +2,10 @@
 //! endpoint over both Streamable HTTP (per-request JWT) and `stdio`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use hyperd_core::auth::UserContext;
+use hyperd_core::config::scrub_secrets;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -11,8 +13,8 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
-use tracing::{info, warn};
 
+use crate::audit::record_audit;
 use crate::registry::{RegistryError, UnifiedRegistry};
 
 /// `rmcp` [`ServerHandler`] backed by a shared [`UnifiedRegistry`].
@@ -165,12 +167,12 @@ fn json_tool_result(val: &impl serde::Serialize) -> Result<CallToolResponse, Mcp
 
 fn registry_err_to_mcp(err: RegistryError) -> McpError {
     match err {
-        RegistryError::AccessDenied(msg) => McpError::invalid_request(msg, None),
-        RegistryError::Policy(p) => McpError::invalid_request(p.to_string(), None),
+        RegistryError::AccessDenied(msg) => McpError::invalid_request(scrub_secrets(&msg), None),
+        RegistryError::Policy(p) => McpError::invalid_request(scrub_secrets(&p.to_string()), None),
         RegistryError::InvalidToolName(msg) | RegistryError::UnknownSource(msg) => {
-            McpError::invalid_params(msg, None)
+            McpError::invalid_params(scrub_secrets(&msg), None)
         }
-        other => McpError::internal_error(other.to_string(), None),
+        other => McpError::internal_error(scrub_secrets(&other.to_string()), None),
     }
 }
 
@@ -216,17 +218,25 @@ impl ServerHandler for HyperdMcpServer {
         let user = self.resolve_user(&context)?;
         let args = request.arguments.unwrap_or_default();
         let tool_name = request.name.as_ref();
-
-        info!(
-            user_id = %user.user_id(),
-            tenant_id = %user.tenant_id(),
-            tool = %tool_name,
-            "mcp call_tool"
-        );
+        let started = Instant::now();
+        let source_id_opt = args
+            .get("source_id")
+            .and_then(Value::as_str)
+            .or_else(|| tool_name.split_once("__").map(|(s, _)| s));
 
         match tool_name {
             "list_sources" => {
                 let sources = self.registry.get_sources_for_user(&user);
+                record_audit(
+                    &user,
+                    tool_name,
+                    None,
+                    Some(sources.len()),
+                    Some(false),
+                    started.elapsed().as_millis() as u64,
+                    "ok",
+                    None,
+                );
                 json_tool_result(&json!({ "sources": sources }))
             }
             "get_schema" => {
@@ -237,6 +247,16 @@ impl ServerHandler for HyperdMcpServer {
                 let schemas = self
                     .registry
                     .get_cached_schemas_for_user(&user, filter.as_deref());
+                record_audit(
+                    &user,
+                    tool_name,
+                    source_id_opt,
+                    Some(schemas.len()),
+                    Some(false),
+                    started.elapsed().as_millis() as u64,
+                    "ok",
+                    None,
+                );
                 json_tool_result(&json!({ "schemas": schemas }))
             }
             "execute_sql" => {
@@ -264,68 +284,112 @@ impl ServerHandler for HyperdMcpServer {
                     self.registry.execute_federated_sql(sql, &user).await
                 };
 
+                let elapsed = started.elapsed().as_millis() as u64;
                 match result {
-                    Ok(res) => json_tool_result(&res),
+                    Ok(res) => {
+                        record_audit(
+                            &user,
+                            tool_name,
+                            source_id_opt,
+                            Some(res.rows.len()),
+                            Some(res.truncated),
+                            elapsed,
+                            "ok",
+                            None,
+                        );
+                        json_tool_result(&res)
+                    }
                     Err(err) => {
-                        warn!(
-                            user_id = %user.user_id(),
-                            tenant_id = %user.tenant_id(),
-                            error = %err,
-                            "execute_sql rejected or failed"
+                        let outcome = match err {
+                            RegistryError::AccessDenied(_) | RegistryError::Policy(_) => "denied",
+                            _ => "error",
+                        };
+                        record_audit(
+                            &user,
+                            tool_name,
+                            source_id_opt,
+                            None,
+                            None,
+                            elapsed,
+                            outcome,
+                            Some(&err.to_string()),
                         );
                         Err(registry_err_to_mcp(err))
                     }
                 }
             }
-            "list_snapshots" => {
+            "list_snapshots" | "list_files" | "read_file" => {
                 let source_id = args
                     .get("source_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
                         McpError::invalid_params("Missing required 'source_id' string.", None)
                     })?;
-                let qualified = format!("{source_id}__list_snapshots");
+                let qualified = format!("{source_id}__{tool_name}");
+                let elapsed = started.elapsed().as_millis() as u64;
                 match self.registry.call_tool(&qualified, &args, &user).await {
-                    Ok(res) => json_tool_result(&res),
-                    Err(err) => Err(registry_err_to_mcp(err)),
-                }
-            }
-            "list_files" => {
-                let source_id = args
-                    .get("source_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        McpError::invalid_params("Missing required 'source_id' string.", None)
-                    })?;
-                let qualified = format!("{source_id}__list_files");
-                match self.registry.call_tool(&qualified, &args, &user).await {
-                    Ok(res) => json_tool_result(&res),
-                    Err(err) => Err(registry_err_to_mcp(err)),
-                }
-            }
-            "read_file" => {
-                let source_id = args
-                    .get("source_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        McpError::invalid_params("Missing required 'source_id' string.", None)
-                    })?;
-                let qualified = format!("{source_id}__read_file");
-                match self.registry.call_tool(&qualified, &args, &user).await {
-                    Ok(res) => json_tool_result(&res),
-                    Err(err) => Err(registry_err_to_mcp(err)),
+                    Ok(res) => {
+                        record_audit(
+                            &user,
+                            tool_name,
+                            Some(source_id),
+                            Some(res.rows.len()),
+                            Some(res.truncated),
+                            elapsed,
+                            "ok",
+                            None,
+                        );
+                        json_tool_result(&res)
+                    }
+                    Err(err) => {
+                        let outcome = match err {
+                            RegistryError::AccessDenied(_) | RegistryError::Policy(_) => "denied",
+                            _ => "error",
+                        };
+                        record_audit(
+                            &user,
+                            tool_name,
+                            Some(source_id),
+                            None,
+                            None,
+                            elapsed,
+                            outcome,
+                            Some(&err.to_string()),
+                        );
+                        Err(registry_err_to_mcp(err))
+                    }
                 }
             }
             qualified if qualified.contains("__") => {
+                let elapsed = started.elapsed().as_millis() as u64;
                 match self.registry.call_tool(qualified, &args, &user).await {
-                    Ok(res) => json_tool_result(&res),
+                    Ok(res) => {
+                        record_audit(
+                            &user,
+                            qualified,
+                            source_id_opt,
+                            Some(res.rows.len()),
+                            Some(res.truncated),
+                            elapsed,
+                            "ok",
+                            None,
+                        );
+                        json_tool_result(&res)
+                    }
                     Err(err) => {
-                        warn!(
-                            user_id = %user.user_id(),
-                            tenant_id = %user.tenant_id(),
-                            tool = %qualified,
-                            error = %err,
-                            "dynamic tool rejected or failed"
+                        let outcome = match err {
+                            RegistryError::AccessDenied(_) | RegistryError::Policy(_) => "denied",
+                            _ => "error",
+                        };
+                        record_audit(
+                            &user,
+                            qualified,
+                            source_id_opt,
+                            None,
+                            None,
+                            elapsed,
+                            outcome,
+                            Some(&err.to_string()),
                         );
                         Err(registry_err_to_mcp(err))
                     }
