@@ -8,15 +8,21 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["files", "rest", "db-sqlite", "db-postgres", "mcp-upstream"]
+default = ["files", "rest", "db-sqlite", "db-postgres", "mcp-upstream", "lakehouse"]
 files = []
 rest = ["dep:reqwest"]
 db-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 db-postgres = ["dep:sqlx", "sqlx/postgres"]
 mcp-upstream = ["dep:rmcp", "dep:tokio"]
+lakehouse = ["files"]
+cloud-s3 = ["hyperd-engine/cloud-s3"]
+cloud-gcs = ["hyperd-engine/cloud-gcs"]
+cloud-azure = ["hyperd-engine/cloud-azure"]
+cloud = ["hyperd-engine/cloud"]
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 datafusion.workspace = true
 futures.workspace = true
 hyperd-core.workspace = true

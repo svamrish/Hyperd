@@ -70,6 +70,7 @@ struct CacheKey {
     tenant_id: String,
     sorted_roles: Vec<String>,
     qualified_name: String,
+    snapshot_key: Option<String>,
     canonical_args: String,
 }
 
@@ -424,19 +425,20 @@ impl UnifiedRegistry {
             validate_sql_for_user(sql, src, user)?;
         }
 
-        let cache_key = build_cache_key(user, qualified_name, arguments);
-        if let Some(cache) = &self.cache
-            && let Some(hit) = cache.get(&cache_key).await
-        {
-            return Ok(hit);
-        }
-
         let connector = self
             .connectors
             .read()
             .ok()
             .and_then(|map| map.get(source_id).cloned())
             .ok_or_else(|| RegistryError::ConnectorNotRegistered(source_id.to_owned()))?;
+
+        let snapshot_key = connector.snapshot_key().await;
+        let cache_key = build_cache_key(user, qualified_name, snapshot_key, arguments);
+        if let Some(cache) = &self.cache
+            && let Some(hit) = cache.get(&cache_key).await
+        {
+            return Ok(hit);
+        }
 
         let mut result = connector.call_tool(raw_name, arguments, user).await?;
 
@@ -533,6 +535,7 @@ impl UnifiedRegistry {
 fn build_cache_key(
     user: &UserContext,
     qualified_name: &str,
+    snapshot_key: Option<String>,
     arguments: &Map<String, Value>,
 ) -> CacheKey {
     let mut sorted_roles = user.roles().to_vec();
@@ -543,6 +546,7 @@ fn build_cache_key(
         tenant_id: user.tenant_id().to_owned(),
         sorted_roles,
         qualified_name: qualified_name.to_owned(),
+        snapshot_key,
         canonical_args,
     }
 }

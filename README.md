@@ -2,7 +2,7 @@
 
 **hyperd** is a **single, governed Model Context Protocol (MCP) endpoint** written in **Rust** and powered by **Apache DataFusion**. It is designed to unify heterogeneous enterprise data sources—relational databases, REST/HTTP APIs, network file shares, local filesystems, and open lakehouse tables—behind one policy-enforced binary supporting both **Streamable HTTP** (multi-tenant JWT) and **`stdio`** transports.
 
-> **Status:** Phases 0–3 are complete: 4-crate Cargo workspace, `hyperd-core` (auth, config, policy), `hyperd-engine` (Apache DataFusion + `GovernedTableProvider` + `ConfinedObjectStore`), `hyperd-connectors` (files/mounted shares, REST, SQLite/PostgreSQL, upstream MCP federation), and `hyperd-server` (`UnifiedRegistry`, `rmcp` Streamable HTTP + `stdio`, `hyperd` CLI). Cloud lakehouse formats (Iceberg, Delta Lake, S3/GCS/Azure Parquet) and production hardening follow in Phases 4–5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
+> **Status:** Phases 0–4 are complete: 4-crate Cargo workspace, `hyperd-core` (auth, config, policy), `hyperd-engine` (Apache DataFusion + `GovernedTableProvider` + `ConfinedObjectStore` with optional S3/GCS/Azure), `hyperd-connectors` (files/mounted shares, Hive-partitioned Parquet, Delta Lake, Apache Iceberg, REST, SQLite/PostgreSQL, upstream MCP federation), and `hyperd-server` (`UnifiedRegistry` with snapshot-aware caching & federation, `rmcp` Streamable HTTP + `stdio`, `hyperd` CLI). Production hardening (secret scrubbing, JSON audit/OTel, Docker packaging) follows in Phase 5 (see [architecture plan](docs/plans/rust-datafusion-architecture.md)).  
 > **Legacy Python Library:** The previous Python implementation (`hyperd`) is archived on the [`legacy-python`](https://github.com/svamrish/hyperd/tree/legacy-python) branch.
 
 ## Workspace Architecture
@@ -13,7 +13,7 @@ All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hype
 | :--- | :--- | :--- |
 | [`hyperd-core`](crates/core) | `auth` (immutable `UserContext`, JWT verification), `config` (YAML models, `${VAR}` expansion, `db_config` merging), and `policy` (hierarchical RBAC, static schema projection, `sqlparser-rs` AST SQL guardrails, row/column policies) | Phase 1 (✅ complete) |
 | [`hyperd-engine`](crates/engine) | Hardened per-request DataFusion `SessionContext`, `GovernedTableProvider` (projection, fail-closed RLS `1=0`, masking), bounded Arrow-to-JSON, and `storage` (`ConfinedObjectStore` over `object_store`) | Phases 2–3 (✅ complete) |
-| [`hyperd-connectors`](crates/connectors) | `SourceConnector` trait, `FileShareConnector`, `RestConnector`, `SqlConnector` (SQLite/Postgres), `McpUpstreamConnector`, `MemoryConnector`, plus planned Iceberg/Delta lakehouse adapters | Phase 3 (✅ core) / Phase 4 (lakehouse) |
+| [`hyperd-connectors`](crates/connectors) | `SourceConnector` trait, `FileShareConnector` (incl. Hive Parquet), `DeltaLakeConnector`, `IcebergConnector`, `RestConnector`, `SqlConnector` (SQLite/Postgres), `McpUpstreamConnector`, `MemoryConnector` | Phases 3–4 (✅ complete) |
 | [`hyperd-server`](crates/server) | `registry` (`UnifiedRegistry` probing, health, catalog projection, federation, `moka` TTL/snapshot caching), `hyperd` CLI (`serve`, `validate`, `doctor`), and `rmcp` MCP server (Streamable HTTP + `stdio`) | Phase 2 (✅ complete) |
 
 ## Data Sources
@@ -24,7 +24,7 @@ All workspace crates use the `hyperd-*` prefix and the CLI binary is named `hype
 | **REST / HTTP APIs** | `RestConnector` (`rest`: `reqwest` -> Arrow/DataFusion RLS & masking) | ✅ Supported (Phase 3) |
 | **Relational Databases** | `SqlConnector` (`sqlx`: SQLite & PostgreSQL; MySQL/MSSQL planned) | ✅ SQLite & PostgreSQL (Phase 3) |
 | **Upstream MCP Servers** | `McpUpstreamConnector` (`rmcp` client over `stdio` and Streamable HTTP) | ✅ Supported (Phase 3) |
-| **Cloud Parquet & Open Table Formats** | Cloud Hive-partitioned Parquet (S3/GCS/Azure), Apache Iceberg (`iceberg-rust`), and Delta Lake (`deltalake`) with pushdown & time travel | Planned (Phase 4) |
+| **Cloud Parquet & Open Table Formats** | Cloud `object_store` (`cloud-s3`, `cloud-gcs`, `cloud-azure`), Hive-partitioned Parquet, `DeltaLakeConnector` (`_delta_log`), and `IcebergConnector` (`metadata/*.metadata.json`) with role-gated time travel & snapshot-aware caching | ✅ Supported (Phase 4) |
 
 ## Using `hyperd-core`
 

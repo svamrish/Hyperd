@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::array::{ArrayRef, StringArray};
 use datafusion::arrow::csv::ReaderBuilder as CsvReaderBuilder;
 use datafusion::arrow::csv::reader::Format as CsvFormat;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -50,7 +52,15 @@ impl FileShareConnector {
             let local_path = store
                 .resolve_local_path(&loc.location)
                 .map_err(|e| ConnectorError::Other(e.to_string()))?;
-            let provider = load_path_as_provider(&local_path, loc.format.as_deref())?;
+            let is_hive = loc
+                .partitioning
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("hive"));
+            let provider = if local_path.is_dir() {
+                load_parquet_dir_as_provider(&local_path, is_hive)?
+            } else {
+                load_path_as_provider(&local_path, loc.format.as_deref())?
+            };
             loaded_tables.insert(table_name.clone(), provider);
         }
 
@@ -132,6 +142,105 @@ fn load_path_as_provider(
         .ok_or_else(|| ConnectorError::Other(format!("Dataset '{}' is empty", path.display())))?;
     let mem = MemTable::try_new(schema, vec![batches]).map_err(EngineError::DataFusion)?;
     Ok(Arc::new(mem))
+}
+
+/// Recursively load a directory of Parquet files (with optional Hive `key=value/` partition
+/// columns appended to each batch) into a DataFusion [`MemTable`].
+fn load_parquet_dir_as_provider(
+    dir: &Path,
+    hive_partitioning: bool,
+) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+    let mut files = Vec::new();
+    collect_parquet_files(dir, &mut files)?;
+    files.sort();
+
+    if files.is_empty() {
+        return Err(ConnectorError::Other(format!(
+            "No Parquet files found in directory '{}'",
+            dir.display()
+        )));
+    }
+
+    let mut all_batches = Vec::new();
+    for file_path in &files {
+        let part_kv: Vec<(String, String)> = if hive_partitioning {
+            extract_hive_partitions(dir, file_path)
+        } else {
+            Vec::new()
+        };
+        let file = File::open(file_path).map_err(EngineError::Io)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(EngineError::Parquet)?
+            .build()
+            .map_err(EngineError::Parquet)?;
+        for batch_res in reader {
+            let batch = batch_res.map_err(EngineError::Arrow)?;
+            let batch = if part_kv.is_empty() {
+                batch
+            } else {
+                append_partition_columns(batch, &part_kv)?
+            };
+            all_batches.push(batch);
+        }
+    }
+
+    let coerced = coerce_batches(all_batches)?;
+    let schema = coerced.first().map(RecordBatch::schema).ok_or_else(|| {
+        ConnectorError::Other(format!("Parquet dir '{}' is empty", dir.display()))
+    })?;
+    let mem = MemTable::try_new(schema, vec![coerced]).map_err(EngineError::DataFusion)?;
+    Ok(Arc::new(mem))
+}
+
+fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ConnectorError> {
+    for entry in std::fs::read_dir(dir).map_err(EngineError::Io)? {
+        let entry = entry.map_err(EngineError::Io)?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_parquet_files(&path, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("parquet") || e.eq_ignore_ascii_case("pq"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn extract_hive_partitions(root: &Path, file: &Path) -> Vec<(String, String)> {
+    let Ok(rel) = file.strip_prefix(root) else {
+        return Vec::new();
+    };
+    let Some(parent) = rel.parent() else {
+        return Vec::new();
+    };
+    parent
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .filter_map(|seg| seg.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+fn append_partition_columns(
+    batch: RecordBatch,
+    part_kv: &[(String, String)],
+) -> Result<RecordBatch, ConnectorError> {
+    let num_rows = batch.num_rows();
+    let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
+    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+    for (k, v) in part_kv {
+        if batch.schema().index_of(k).is_ok() {
+            continue;
+        }
+        fields.push(Arc::new(Field::new(k, DataType::Utf8, false)));
+        let arr: ArrayRef = Arc::new(StringArray::from(vec![v.as_str(); num_rows]));
+        cols.push(arr);
+    }
+    let schema = Arc::new(Schema::new(fields));
+    Ok(RecordBatch::try_new(schema, cols).map_err(EngineError::Arrow)?)
 }
 
 #[async_trait]

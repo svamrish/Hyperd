@@ -6,6 +6,8 @@
 
 #[cfg(feature = "files")]
 pub mod files;
+#[cfg(feature = "lakehouse")]
+pub mod lakehouse;
 #[cfg(feature = "mcp-upstream")]
 pub mod mcp_upstream;
 #[cfg(feature = "rest")]
@@ -87,6 +89,13 @@ pub trait SourceConnector: Send + Sync {
         false
     }
 
+    /// Optional snapshot/version fingerprint for snapshot-aware result caching.
+    /// Lakehouse connectors (Delta, Iceberg) return their latest version/snapshot IDs so new
+    /// commits bypass stale TTL cache entries.
+    async fn snapshot_key(&self) -> Option<String> {
+        None
+    }
+
     /// Release underlying connections/resources cleanly.
     async fn close(&self) -> Result<(), ConnectorError> {
         Ok(())
@@ -117,6 +126,18 @@ pub async fn build_connector(
         #[cfg(feature = "db-postgres")]
         "postgres" | "postgresql" => {
             let conn = sql::SqlConnector::connect(source.clone(), engine_config).await?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "lakehouse")]
+        "delta" => {
+            let conn =
+                lakehouse::delta::DeltaLakeConnector::new(source.clone(), engine_config).await?;
+            Ok(Some(Arc::new(conn)))
+        }
+        #[cfg(feature = "lakehouse")]
+        "iceberg" => {
+            let conn =
+                lakehouse::iceberg::IcebergConnector::new(source.clone(), engine_config).await?;
             Ok(Some(Arc::new(conn)))
         }
         #[cfg(feature = "mcp-upstream")]

@@ -225,7 +225,7 @@ MCP Client (LLM / Agent / App)
 - Add **Relational DB** connectors (`sqlx` Postgres/SQLite first, followed by MySQL and `tiberius` MSSQL as feature-gated adapters).
 - Add **Upstream MCP federation** (`rmcp` client over `stdio` and Streamable HTTP/SSE).
 
-### Phase 4 — Lakehouse & Federated Analytics
+### Phase 4 — Lakehouse & Federated Analytics (✅ complete)
 - Add Hive-partitioned Parquet datasets over S3/GCS/Azure via `object_store` feature flags.
 - Add **Apache Iceberg** (`iceberg-rust` + `iceberg-datafusion`) and **Delta Lake** (`deltalake`) connectors wrapped in `GovernedTableProvider`.
 - Add snapshot-aware cache keys, `list_snapshots` tool, and role-gated time travel (`snapshot_id`, `version`, `as_of_timestamp`).

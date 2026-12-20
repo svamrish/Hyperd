@@ -24,6 +24,7 @@ hyperd-server = { path = "crates/server" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8.9"
+bytes = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 datafusion = "56.0.0"
 futures = "0.3"

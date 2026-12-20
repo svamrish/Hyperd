@@ -89,9 +89,33 @@ impl HyperdMcpServer {
                         "source_id": {
                             "type": "string",
                             "description": "Optional target source ID; omit for cross-source federated query"
+                        },
+                        "version": {
+                            "type": "integer",
+                            "description": "Optional Delta Lake version for role-gated time travel"
+                        },
+                        "snapshot_id": {
+                            "type": "integer",
+                            "description": "Optional Apache Iceberg snapshot ID for role-gated time travel"
+                        },
+                        "as_of_timestamp_ms": {
+                            "type": "integer",
+                            "description": "Optional epoch-ms timestamp for role-gated time travel"
                         }
                     },
                     "required": ["sql"]
+                }),
+            ),
+            make_tool(
+                "list_snapshots",
+                "List historical snapshots or commit versions for a lakehouse source (Iceberg / Delta Lake), gated by allow_time_travel_roles.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "Target lakehouse source ID" },
+                        "table": { "type": "string", "description": "Optional table name" }
+                    },
+                    "required": ["source_id"]
                 }),
             ),
             make_tool(
@@ -225,6 +249,16 @@ impl ServerHandler for HyperdMcpServer {
                     let qualified = format!("{source_id}__execute_sql");
                     let mut sql_args = Map::new();
                     sql_args.insert("sql".to_owned(), Value::String(sql.to_owned()));
+                    for key in [
+                        "version",
+                        "snapshot_id",
+                        "as_of_timestamp_ms",
+                        "as_of_timestamp",
+                    ] {
+                        if let Some(val) = args.get(key) {
+                            sql_args.insert(key.to_owned(), val.clone());
+                        }
+                    }
                     self.registry.call_tool(&qualified, &sql_args, &user).await
                 } else {
                     self.registry.execute_federated_sql(sql, &user).await
@@ -241,6 +275,19 @@ impl ServerHandler for HyperdMcpServer {
                         );
                         Err(registry_err_to_mcp(err))
                     }
+                }
+            }
+            "list_snapshots" => {
+                let source_id = args
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpError::invalid_params("Missing required 'source_id' string.", None)
+                    })?;
+                let qualified = format!("{source_id}__list_snapshots");
+                match self.registry.call_tool(&qualified, &args, &user).await {
+                    Ok(res) => json_tool_result(&res),
+                    Err(err) => Err(registry_err_to_mcp(err)),
                 }
             }
             "list_files" => {
